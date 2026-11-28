@@ -251,7 +251,7 @@ function createGPSClock(now) {
 
 return view.extend({
 	load: function() {
-		return fresh.check(40101, [ modemtabs, mutil ]).then(function() {
+		return fresh.check(40102, [ modemtabs, mutil ]).then(function() {
 			return L.resolveDefault(uci.load('5gmodem'));
 		});
 	},
@@ -329,13 +329,15 @@ return view.extend({
 		mp.msg = E('div', { 'class': 'tg-gps-mapmsg' }, E('div', {}, [ mp.msgIco, mp.msgB, mp.msgT, mp.load ]));
 		mp.box = E('div', { 'class': 'tg-gps-map empty' }, [ mp.lf, mp.msg ]);
 		mp.links = {};
-		var linkEl = function(k, label) {
-			mp.links[k] = E('a', { 'target': '_blank', 'rel': 'noopener noreferrer' }, label);
+		var linkEl = function(k, label, title) {
+			mp.links[k] = E('a', { 'target': '_blank', 'rel': 'noopener noreferrer', 'role': 'link',
+				'title': title || label, 'aria-disabled': 'true' }, label);
 			return mp.links[k];
 		};
 		mp.open = E('div', { 'class': 'tg-gps-open dim' }, [
 			E('span', {}, _('Open in')),
-			linkEl('ya', _('Yandex Maps')), linkEl('g', _('Google Maps')), linkEl('2gis', _('2GIS')), linkEl('osm', 'OSM')
+			linkEl('ya', 'Yandex', _('Yandex Maps')), linkEl('g', 'Google', _('Google Maps')),
+			linkEl('2gis', _('2GIS')), linkEl('osm', 'OSM', _('OpenStreetMap'))
 		]);
 		mp.style = E('select', { 'class': 'cbi-input-select', 'aria-label': _('Map style'), 'change': function() { setMapStyle(mp.style.value, true); } },
 			(customMap ? [ customMap ] : []).concat(MAPS).map(function(m) { return E('option', { 'value': m.k }, [ m.n ]); }));
@@ -866,7 +868,12 @@ return view.extend({
 			/* map */
 			['ya', 'g', '2gis', 'osm'].forEach(function(k) {
 				var a = mp.links[k];
-				if (!fixed) { a.removeAttribute('href'); return; }
+				if (!fixed) {
+					a.removeAttribute('href');
+					a.setAttribute('aria-disabled', 'true');
+					return;
+				}
+				a.removeAttribute('aria-disabled');
 				var la = (+j.lat).toFixed(6), lo = (+j.lon).toFixed(6);
 				a.href = {
 					ya: 'https://yandex.ru/maps/?pt=' + lo + ',' + la + '&z=16&l=map',

@@ -5960,6 +5960,9 @@ msgid "The package was installed, but the version did not change. The release fi
 msgstr "软件包已安装，但版本没有变化。发布文件可能有问题。"
 
 
+msgid "Connecting to GitHub…"
+msgstr "正在连接 GitHub…"
+
 msgid "Downloading: %d of %d KB"
 msgstr "正在下载：%d / %d KB"
 
@@ -7751,3 +7754,27 @@ msgstr "调制解调器正忙"
 
 msgid "Could not read GPS data."
 msgstr "无法读取 GPS 数据。"
+
+msgid "Connect the signed 5gmodem package feed using the README instructions, then try again."
+msgstr "按 README 中的说明添加已签名的 5gmodem 软件源，然后重试。"
+
+msgid "The update signature could not be verified."
+msgstr "无法验证更新的签名。"
+
+msgid "Install the package from the signed 5gmodem feed, then refresh this page."
+msgstr "从已签名的 5gmodem 软件源安装该软件包，然后刷新此页。"
+
+msgid "Installation guide"
+msgstr "安装指南"
+
+msgid "Interface cards"
+msgstr "接口卡片"
+
+msgid "Active interface is hidden: %s"
+msgstr "当前接口已隐藏：%s"
+
+msgid "Could not load the settings."
+msgstr "无法加载设置。"
+
+msgid "Could not switch to the selected interface."
+msgstr "无法切换到选定的接口。"

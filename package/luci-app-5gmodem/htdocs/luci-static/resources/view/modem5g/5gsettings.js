@@ -141,6 +141,10 @@ function updLines(main, sub) {
 
 function updErrText(e, fb, pk) {
 	switch (e) {
+	case 'feed_key_missing':
+		return _('Connect the signed 5gmodem package feed using the README instructions, then try again.');
+	case 'invalid_signature':
+		return _('The update signature could not be verified.');
 	case 'helper_update_failed':
 		return _('Could not update the installed MediaTek helper package.');
 	case 'world_broken':
@@ -451,12 +455,17 @@ function updProgress(d) {
 		[ 'cache', 90, _('Refreshing the page cache…') ]
 	];
 	var floor = 2, cap = 5, txt = _('Preparing: reading the release…');
-	if (d.stage === 'download' && +d.total > 0) {
-		floor = cap = 5 + 20 * Math.min(+d.done || 0, +d.total) / +d.total;
-		txt = _('Downloading: %d of %d KB').format(updKB(d.done), updKB(d.total));
-	} else if (d.stage === 'download') {
-		floor = 5; cap = 24;
-		txt = _('Downloading: %d KB').format(updKB(d.done));
+	if (d.stage === 'download') {
+		var done = +d.done || 0, total = +d.total || 0;
+		var downloadedKB = updKB(done);
+		if (total > 0) {
+			floor = cap = 5 + 20 * Math.min(done, total) / total;
+		} else {
+			floor = 5; cap = 24;
+		}
+		txt = downloadedKB <= 0 ? _('Connecting to GitHub…')
+			: total > 0 ? _('Downloading: %d of %d KB').format(downloadedKB, updKB(total))
+			: _('Downloading: %d KB').format(downloadedKB);
 	} else if (d.stage === 'install') {
 		var i = steps.length - 1;
 		while (i > 0 && steps[i][0] !== (d.step || '')) { i--; }
@@ -1000,7 +1009,7 @@ function wlList(cfg, persist) {
 return view.extend({
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40102, [ extip, healthform, modemtabs, mutil ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40103, [ extip, healthform, modemtabs, mutil ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {

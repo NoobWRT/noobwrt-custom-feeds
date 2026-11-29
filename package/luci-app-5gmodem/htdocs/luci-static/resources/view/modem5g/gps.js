@@ -7,6 +7,7 @@
 'require view.modem5g.modemtabs as modemtabs';
 'require view.modem5g.mutil as mutil';
 'require view.modem5g.fresh as fresh';
+'require view.modem5g.workbench as workbench';
 'require view.modem5g.maplayers as maplayers';
 'require view.modem5g.terrainlayers as terrainlayers';
 'require view.modem5g.vectorlayers as vectorlayers';
@@ -251,7 +252,7 @@ function createGPSClock(now) {
 
 return view.extend({
 	load: function() {
-		return fresh.check(40103, [ modemtabs, mutil ]).then(function() {
+		return fresh.check(40104, [ modemtabs, mutil ]).then(function() {
 			return L.resolveDefault(uci.load('5gmodem'));
 		});
 	},
@@ -351,9 +352,9 @@ return view.extend({
 			else if (st.map.hasLayer(st[key])) { st.map.removeLayer(st[key]); }
 		}
 		st.measurements=measurementlayers.build({fetch:maplayers.tile,report:function(code,retryAfter){externalLayers.measurementStatus(code,retryAfter);}});
-		var externalLayers = maplayers.build({ measurements:st.measurements,onExplore: function() { setFollow(false); }, getOperator: function() {
+		var externalLayers = maplayers.build({ measurements:st.measurements,onExplore: function() { setFollow(false); }, getServingCell: function() {
 			return L.resolveDefault(fs.exec_direct('/usr/share/5gmodem/5gmodem.sh', args(['cached', '10'])), '{}').then(function(out) {
-				try { return JSON.parse(out || '{}'); } catch (e) { return {}; }
+				return mutil.fourcellsServingCell(JSON.parse(out || '{}'));
 			});
 		} });
 		st.terrain = terrainlayers.build();
@@ -509,7 +510,6 @@ return view.extend({
 			E('div', { 'class': 'tg-gps-rxnote', 'style': 'margin-top:6px' }, _('A cold start takes several minutes under open sky.'))
 		]);
 		rx.restart = E('button', { 'class': 'cbi-button', 'style': 'display:none' }, _('Restart the search'));
-		rx.power = E('button', { 'class': 'cbi-button tg-gps-pw', 'style': 'display:none' }, _('Turn GNSS on'));
 		rx.rebootNote = E('div', { 'class': 'tg-gps-rxnote', 'style': 'display:none' },
 			_('On this modem the GNSS setting is stored in the modem and applied by its restart: the connection drops for about a minute.'));
 		// Telit: the connector the receiver listens on (gps.sh antport); hidden for other modems
@@ -549,7 +549,7 @@ return view.extend({
 				E('div', {}, [ E('span', { 'class': 'lbl' }, _('Source')), rx.src ]),
 				rx.modes,
 				rx.ant,
-				E('div', { 'class': 'tg-gps-rxact' }, [ rx.restart, rx.power ]),
+				E('div', { 'class': 'tg-gps-rxact' }, [ rx.restart ]),
 				rx.rebootNote
 			])
 		], !isPhone);
@@ -579,7 +579,7 @@ return view.extend({
 		]);
 
 		/* ---------- actions ---------- */
-		var powerBtns = [ hd.power, hd.powerM, rx.power ];
+		var powerBtns = [ hd.power, hd.powerM ];
 		function setBusy(on) {
 			st.busy = on;
 			powerBtns.concat([ rx.restart, rx.antSel ]).forEach(function(b) { b.disabled = on; });
@@ -732,12 +732,14 @@ return view.extend({
 		function drawMap() {
 			var j = st.positionUnavailable ? {} : (st.last || {});
 			if (!st.map) { return; }
-			if (j.lat == null || !(+j.fix > 0)) {
+			if (j.lat == null || j.lon == null || !Number.isFinite(+j.lat) || !Number.isFinite(+j.lon) || !(+j.fix > 0)) {
+				externalLayers.setReceiverPosition(null);
 				if (st.marker) { st.map.removeLayer(st.marker); st.marker = null; }
 				if (st.ring) { st.map.removeLayer(st.ring); st.ring = null; }
 				return;
 			}
 			var lf = st.lf, ll = [ +j.lat, +j.lon ];
+			externalLayers.setReceiverPosition(ll);
 			var h = num(j.hdop, 1);
 			if (h !== null && +h > 0) {
 				if (!st.ring) {
@@ -861,9 +863,14 @@ return view.extend({
 					hd.loc.textContent = _('Under open sky the first fix takes from 30 s to several minutes.');
 				}
 			}
-			var showPower = managed && off;
-			hd.power.style.display = showPower ? '' : 'none';
-			hd.powerMRow.style.display = showPower ? '' : 'none';
+			var running = j.state === 'on';
+			powerBtns.forEach(function(button) {
+				button.textContent = running ? _('Turn GNSS off') : _('Turn GNSS on');
+				button.classList.toggle('cbi-button-negative', running);
+				button.classList.toggle('cbi-button-action', !running);
+			});
+			hd.power.style.display = managed ? '' : 'none';
+			hd.powerMRow.style.display = managed ? '' : 'none';
 
 			/* map */
 			['ya', 'g', '2gis', 'osm'].forEach(function(k) {
@@ -874,13 +881,7 @@ return view.extend({
 					return;
 				}
 				a.removeAttribute('aria-disabled');
-				var la = (+j.lat).toFixed(6), lo = (+j.lon).toFixed(6);
-				a.href = {
-					ya: 'https://yandex.ru/maps/?pt=' + lo + ',' + la + '&z=16&l=map',
-					g: 'https://www.google.com/maps?q=' + la + ',' + lo,
-					'2gis': 'https://2gis.ru/geo/' + lo + ',' + la,
-					osm: 'https://www.openstreetmap.org/?mlat=' + la + '&mlon=' + lo + '#map=16/' + la + '/' + lo
-				}[k];
+				a.href = workbench.mapLinks(j.lat, j.lon)[k];
 			});
 			mp.open.classList.toggle('dim', !fixed);
 			if (fixed) {
@@ -932,9 +933,6 @@ return view.extend({
 			var showModes = managed && modes.length > 0 && j.state === 'on';
 			rx.modes.style.display = showModes ? '' : 'none';
 			rx.restart.style.display = showModes ? '' : 'none';
-			rx.power.style.display = managed ? '' : 'none';
-			rx.power.textContent = j.state === 'on' ? _('Turn GNSS off') : _('Turn GNSS on');
-			rx.power.className = 'cbi-button tg-gps-pw ' + (j.state === 'on' ? 'cbi-button-negative' : 'cbi-button-action');
 			rx.rebootNote.style.display = (managed && +j.reboot === 1) ? '' : 'none';
 		}
 
@@ -956,6 +954,7 @@ return view.extend({
 			if (document.hidden || st.busy) { next(); return; }
 			// an answer for the modem shown before an in-place switch must not paint over the new one
 			var forPath = pageModemPath;
+			externalLayers.updateServingCell();
 			run([ 'status' ]).then(function(j) { if (forPath === pageModemPath) { return show(j); } }).finally(next);
 		}
 

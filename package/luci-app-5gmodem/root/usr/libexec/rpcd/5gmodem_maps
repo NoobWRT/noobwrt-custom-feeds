@@ -1,12 +1,21 @@
 #!/bin/sh
 # Account credentials never travel through command-line arguments or diagnostics.
-. /usr/share/libubox/jshn.sh
+. "${MODEM5G_MAP_JSHN:-/usr/share/libubox/jshn.sh}"
 umask 077
 
-ACCOUNT_DIR=/etc/5gmodem-private
+ACCOUNT_DIR=${MODEM5G_MAP_ACCOUNT_DIR:-/etc/5gmodem-private}
 ACCOUNT_FILE=$ACCOUNT_DIR/maps.json
-RUNTIME=/tmp/5gmodem-private/maps
+RUNTIME_DIR=${MODEM5G_MAP_RUNTIME_DIR:-/tmp/5gmodem-private}
+RUNTIME=$RUNTIME_DIR/maps
 FOURCELLS_UA=luci-app-5gmodem
+
+maps_json_file() {
+	if command -v json_load_file >/dev/null 2>&1; then
+		json_load_file "$1"
+	else
+		json_load "$(cat "$1")"
+	fi
+}
 
 cache_valid() {
 	local stamp key
@@ -92,7 +101,8 @@ reply_error() {
 read_account() {
 	stored_login= stored_password=
 	[ -f "$ACCOUNT_FILE" ] || return 0
-	json_load "$(cat "$ACCOUNT_FILE")" 2>/dev/null || return 1
+	maps_json_file "$ACCOUNT_FILE" 2>/dev/null || return 1
+	if [ -n "$1" ]; then json_select "$1" 2>/dev/null || :; fi
 	json_get_var stored_login login
 	json_get_var stored_password password
 }
@@ -101,7 +111,7 @@ read_account() {
 # map data. Refresh tokens and JWT payloads stay in private files, never argv.
 fourcells_login_saved() {
 	local stored_login stored_password result
-	read_account
+	read_account fourcells
 	[ -n "$stored_login" ] && [ -n "$stored_password" ] || { session_error=sign_in_required; return 1; }
 	json_init
 	json_add_string login "$stored_login"
@@ -136,7 +146,7 @@ ensure_speedmetrics_session() {
 		[ "$locked" != 1 ] || flock -u 7
 		return 0
 	fi
-	read_account
+	read_account speedmetrics
 	[ -n "$stored_login" ] && [ -n "$stored_password" ] || return 1
 	now=$(cut -d. -f1 /proc/uptime)
 	if read -r retry_at retry_error 2>/dev/null < "$RUNTIME/speedmetrics-retry"; then
@@ -249,11 +259,15 @@ ensure_fourcells_session() {
 }
 
 account_status() {
-	read_account
+	local stored_login stored_password speed_login speed_configured=0
+	read_account speedmetrics
+	speed_login=$stored_login
+	[ -n "$stored_login" ] && [ -n "$stored_password" ] && speed_configured=1
+	read_account fourcells
 	local login="$stored_login" configured=0 fourcells=not_checked speedmetrics=not_checked checked_at=0
 	[ -n "$stored_login" ] && [ -n "$stored_password" ] && configured=1
 	if [ -f "$RUNTIME/status.json" ]; then
-		json_load "$(cat "$RUNTIME/status.json")" 2>/dev/null && {
+		maps_json_file "$RUNTIME/status.json" 2>/dev/null && {
 			json_get_var fourcells fourcells
 			json_get_var speedmetrics speedmetrics
 			json_get_var checked_at checked_at
@@ -263,6 +277,8 @@ account_status() {
 	json_add_boolean ok 1
 	json_add_boolean configured "$configured"
 	json_add_string login "$login"
+	json_add_string speedmetrics_login "$speed_login"
+	json_add_boolean speedmetrics_configured "$speed_configured"
 	json_add_string fourcells "${fourcells:-not_checked}"
 	json_add_string speedmetrics "${speedmetrics:-not_checked}"
 	json_add_int checked_at "${checked_at:-0}"
@@ -271,7 +287,7 @@ account_status() {
 
 acquire_lock() {
 	mkdir -p "$RUNTIME" || return 1
-	chmod 700 /tmp/5gmodem-private "$RUNTIME" || return 1
+	chmod 700 "$RUNTIME_DIR" "$RUNTIME" || return 1
 	if command -v flock >/dev/null 2>&1; then
 		exec 9>"$RUNTIME/account.lock" || return 1
 		case "$1" in
@@ -310,7 +326,8 @@ cleanup() {
 read_candidate() {
 	local input kind
 	IFS= read -r input
-	json_load "$input" 2>/dev/null || { reply_error invalid; return 1; }
+	printf '%s\n' "$input" > "$work/candidate.json" || { reply_error storage; return 1; }
+	maps_json_file "$work/candidate.json" 2>/dev/null || { reply_error invalid; return 1; }
 	json_get_type kind login
 	[ "$kind" = string ] || { reply_error invalid; return 1; }
 	json_get_var candidate_login login
@@ -318,7 +335,9 @@ read_candidate() {
 	[ "$kind" = string ] || { reply_error invalid; return 1; }
 	json_get_var candidate_password password
 	[ -n "$candidate_login" ] && [ "${#candidate_login}" -le 254 ] && [ "${#candidate_password}" -le 1024 ] || { reply_error invalid; return 1; }
-	read_account
+	json_get_var provider service
+	case "$provider" in ''|fourcells|speedmetrics) ;; *) reply_error invalid; return 1 ;; esac
+	read_account "$provider"
 	if [ -z "$candidate_password" ] && [ "$candidate_login" = "$stored_login" ]; then candidate_password=$stored_password; fi
 	[ -n "$candidate_password" ] || { reply_error password_required; return 1; }
 }
@@ -339,7 +358,7 @@ authenticate() {
 		429) result=rate_limited ;;
 		200)
 			result=rejected
-			if json_load "$(cat "$work/$service.reply")" 2>/dev/null; then
+			if maps_json_file "$work/$service.reply" 2>/dev/null; then
 				if [ "$service" = speedmetrics ]; then
 					json_get_var token ok
 					if [ "$token" = 1 ] && grep -Eq '^#HttpOnly_|^[^#[:space:]]' "$work/$service.cookie"; then
@@ -363,23 +382,45 @@ authenticate() {
 }
 
 login_account() {
-	local candidate_login candidate_password service result tmp
-	read_candidate || return 0
+	local candidate_login candidate_password provider service services result tmp stored_login stored_password other other_login other_password
 	command -v curl >/dev/null 2>&1 || { reply_error curl_required; return; }
 	work=$(mktemp -d "$RUNTIME/login.XXXXXX") || { reply_error storage; return; }
+	read_candidate || return 0
 	json_init
 	json_add_string login "$candidate_login"
 	json_add_string password "$candidate_password"
 	json_dump > "$work/request.json"
-	authenticate fourcells & auth_pid_1=$!
-	authenticate speedmetrics & auth_pid_2=$!
-	wait "$auth_pid_1"; auth_pid_1=
-	wait "$auth_pid_2"; auth_pid_2=
+	if [ -n "$provider" ]; then
+		services=$provider
+		authenticate "$provider"
+	else
+		services='fourcells speedmetrics'
+		authenticate fourcells & auth_pid_1=$!
+		authenticate speedmetrics & auth_pid_2=$!
+		wait "$auth_pid_1"; auth_pid_1=
+		wait "$auth_pid_2"; auth_pid_2=
+	fi
 	# A failed candidate must leave the saved account and both sessions intact.
-	for service in fourcells speedmetrics; do
+	for service in $services; do
 		result=$(cat "$work/$service.result" 2>/dev/null) || result=network
 		if [ "$result" != ok ]; then reply_error "${result:-network}" "$service"; return; fi
 	done
+	if [ -n "$provider" ]; then
+		case "$provider" in fourcells) other=speedmetrics ;; speedmetrics) other=fourcells ;; esac
+		read_account "$other"
+		other_login=$stored_login
+		other_password=$stored_password
+		json_init
+		json_add_object "$provider"
+		json_add_string login "$candidate_login"
+		json_add_string password "$candidate_password"
+		json_close_object
+		json_add_object "$other"
+		json_add_string login "$other_login"
+		json_add_string password "$other_password"
+		json_close_object
+		json_dump > "$work/request.json" || { reply_error storage; return; }
+	fi
 	mkdir -p "$ACCOUNT_DIR" && chmod 700 "$ACCOUNT_DIR" || { reply_error storage; return; }
 	tmp=$(mktemp "$ACCOUNT_DIR/.maps.XXXXXX") || { reply_error storage; return; }
 	if ! cat "$work/request.json" > "$tmp" || ! mv -f "$tmp" "$ACCOUNT_FILE"; then
@@ -387,12 +428,22 @@ login_account() {
 		reply_error storage
 		return
 	fi
-	mv "$work/fourcells.session" "$RUNTIME/fourcells.json"
-	mv "$work/speedmetrics.session" "$RUNTIME/speedmetrics.cookie"
-	rm -f "$RUNTIME/refresh-retry" "$RUNTIME/speedmetrics-retry" "$RUNTIME/auth-rejected-fourcells" "$RUNTIME/auth-rejected-speedmetrics"
+	for service in $services; do
+		case "$service" in
+			fourcells)
+				mv "$work/fourcells.session" "$RUNTIME/fourcells.json" || { reply_error storage; return; }
+				rm -f "$RUNTIME/refresh-retry" "$RUNTIME/fourcells-sign.json"
+				;;
+			speedmetrics)
+				mv "$work/speedmetrics.session" "$RUNTIME/speedmetrics.cookie" || { reply_error storage; return; }
+				rm -f "$RUNTIME/speedmetrics-retry"
+				;;
+		esac
+		rm -f "$RUNTIME/auth-rejected-$service"
+	done
 	json_init
-	json_add_string fourcells ok
-	json_add_string speedmetrics ok
+	[ ! -f "$RUNTIME/status.json" ] || maps_json_file "$RUNTIME/status.json" 2>/dev/null || json_init
+	for service in $services; do json_add_string "$service" ok; done
 	json_add_int checked_at "$(date +%s)"
 	json_dump > "$work/status.json"
 	mv "$work/status.json" "$RUNTIME/status.json"
@@ -710,7 +761,7 @@ EOF
 }
 
 case "$1" in
-	list) echo '{"status":{},"login":{"login":"str","password":"str"},"layers":{"kind":"str","south":"str","west":"str","north":"str","east":"str","zoom":"str","operator":"str","technology":"str"},"tile":{"x":"str","y":"str","zoom":"str","operator":"str","technology":"str"},"tiles":{"tiles":"str","zoom":"str","operator":"str","technology":"str"}}' ;;
+	list) echo '{"status":{},"login":{"login":"str","password":"str","service":"str"},"layers":{"kind":"str","south":"str","west":"str","north":"str","east":"str","zoom":"str","operator":"str","technology":"str"},"tile":{"x":"str","y":"str","zoom":"str","operator":"str","technology":"str"},"tiles":{"tiles":"str","zoom":"str","operator":"str","technology":"str"}}' ;;
 	call)
 		case "$2" in
 			status) account_status ;;

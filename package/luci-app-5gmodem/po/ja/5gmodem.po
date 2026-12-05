@@ -7785,6 +7785,9 @@ msgstr "PCI と EARFCN が一致する隣接セルの測定値"
 msgid "Serving tower"
 msgstr "接続中の基地局"
 
+msgid "No default route"
+msgstr "デフォルトルートがありません"
+
 msgid "Map proxy"
 msgstr "地図用プロキシ"
 

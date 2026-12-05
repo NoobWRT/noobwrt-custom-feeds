@@ -217,7 +217,7 @@ function applyGateTabs() {
 		var no = sid ? String(uci.get('5gmodem', sid, 'netonly') || '') : '';
 		gateHideRule('align-tab-hide', 'align', al !== '1' || no === '1');
 		var gp = sid ? String(uci.get('5gmodem', sid, 'show_gps') || '') : '';
-		gateHideRule('stats-tab-hide', 'stats', stt === '0');
+		gateHideRule('stats-tab-hide', 'stats', !L.env.desktop && stt === '0');
 		gateHideRule('gpsopt-tab-hide', 'gps', gp === '0');
 		netonlyHideTabs(no === '1');
 		try {
@@ -575,7 +575,7 @@ function pageFadeIn() {
 }
 
 return baseclass.extend({
-	API: 40113,
+	API: 40114,
 	renderBar: function() {
 		pageFadeIn();
 		return loadModems().then(function(st) {

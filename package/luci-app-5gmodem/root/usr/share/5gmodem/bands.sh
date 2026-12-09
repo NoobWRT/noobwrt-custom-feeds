@@ -1478,6 +1478,24 @@ if [ "$_PORT_OK" = 1 ]; then
 	fi
 fi
 
+if [ "$_AVIDPID" = "03f00857" ] && [ -n "$_PROFILE_LOADED" ]; then
+	. /usr/share/5gmodem/lib.sh
+	_lt_band_iface=$(uci -q get "5gmodem.$_bs_sec.network")
+	_lt_band_port=$(lt4220_qmi_port "$_bs_am" "$_lt_band_iface")
+	if [ -n "$_lt_band_port" ] && command -v qmicli >/dev/null 2>&1 \
+	   && { [ "$_PORT_OK" != 1 ] || ! /usr/share/5gmodem/atprobe.sh "$_DEVICE" model; }; then
+		_LT4220_BAND_QMI=$_lt_band_port
+		_PORT_OK=1
+		_BAND_READONLY=1
+		_BAND_NO_TAKEOVER=1
+		case "$1" in
+			set*) echo '{"error":"AT port unavailable"}'; exit 1 ;;
+		esac
+		_LT4220_BAND_CAP=$(lt4220_qmi_read "$_bs_am" "$_lt_band_iface" "$_lt_band_port" --dms-get-band-capabilities)
+		_LT4220_BAND_PREF=$(lt4220_qmi_read "$_bs_am" "$_lt_band_iface" "$_lt_band_port" --nas-get-system-selection-preference)
+	fi
+fi
+
 if [ "$_BAND_VIA" = "mmcli" ]; then
 	_IFACE=$(uci -q get "5gmodem.$_bs_sec.network")
 	[ -n "$_IFACE" ] || _IFACE=$(_global_opt network)
@@ -2354,6 +2372,12 @@ case $1 in
 		if [ "x$ULCA" != "xUnsupported" ]; then
 			json_add_string ulca "$ULCA"
 			[ "$(uci -q get "5gmodem.m_$(active_modem | sed 's/[^A-Za-z0-9]/_/g').save_ulca")" = 1 ] && json_add_int ulca_saved 1
+		fi
+		if [ "$_PORT_OK" = "1" ] && command -v bands_read_snapshot >/dev/null 2>&1; then
+			bands_read_snapshot
+		fi
+		if [ "$_PORT_OK" = "1" ] && command -v bands_split_nr >/dev/null 2>&1 && bands_split_nr; then
+			json_add_boolean split_nr 1
 		fi
 		json_add_array supported
 		T=$(getsupportedbands)

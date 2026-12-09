@@ -493,6 +493,10 @@ case "$REQ" in
 		   && [ -f "/lib/netifd/proto/$_mki_saved.sh" ]; then
 			PROTO="$_mki_saved"
 			logger -t 5gmodem "mkiface: auto -> saved user choice ($_mki_saved)"
+		elif [ "$DRV" = qmi_wwan ] && [ -n "$DEV" ] && [ -f /lib/netifd/proto/modemmanager.sh ] \
+		   && command -v mmcli >/dev/null 2>&1 && [ "$(lt4220_legacy_qmi_port "$AMP")" = "$DEV" ]; then
+			PROTO="modemmanager"
+			logger -t 5gmodem "mkiface: $AMP is an HP lt4220 in legacy QMI mode - driving via ModemManager"
 		elif soc_modem_node "$AMP" >/dev/null && [ -f /lib/netifd/proto/modemmanager.sh ]; then
 			PROTO="modemmanager"
 			logger -t 5gmodem "mkiface: $AMP is a built-in SoC modem - driving via ModemManager"
@@ -677,6 +681,14 @@ case "$PROTO" in
 			uci set "network.$IF.auth=none"
 			_mdp=$(ctrl_devpath "$IDEV")
 			[ -n "$_mdp" ] && [ -d "$_mdp/usbmisc" ] && uci set "network.$IF.devpath=$_mdp"
+			case "$PROTO:$_mdp" in
+				qmi:*:1.1)
+					_mq_usb=${_mdp%:*}
+					# The lt4220 can complete the raw-IP session without a DHCP lease.
+					if [ "$(cat "$_mq_usb/idVendor" 2>/dev/null):$(cat "$_mq_usb/idProduct" 2>/dev/null):$(cat "$_mq_usb/bNumConfigurations" 2>/dev/null)" = 03f0:0857:1 ]; then
+						uci set "network.$IF.dhcp=0"
+					fi ;;
+			esac
 		elif proto_in serial "$PROTO" && [ "$PROTO" != ppp ]; then
 			uci set "network.$IF.auth=none"
 		fi

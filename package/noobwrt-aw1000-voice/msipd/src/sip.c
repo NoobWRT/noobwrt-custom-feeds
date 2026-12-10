@@ -612,6 +612,16 @@ static struct leg *leg_of(void *arg)
 	return arg;
 }
 
+static bool other_leg_live(const struct leg *self)
+{
+	int i;
+
+	for (i = 0; i < PHONES_MAX; i++)
+		if (&legs[i] != self && legs[i].sess)
+			return true;
+	return false;
+}
+
 static void drop_legs(void)
 {
 	int i;
@@ -654,7 +664,13 @@ static void on_close(int err, const struct sip_msg *msg, void *arg)
 	(void)err;
 	(void)msg;
 	if (l && l->sess) {
+		/* The phone declined or could not be reached. The modem has to
+		 * stop ringing once no other leg is still live. */
+		bool last = !active && !other_leg_live(l);
+
 		l->sess = NULL;
+		if (last)
+			cb->hangup();
 		return;
 	}
 	if (active) {

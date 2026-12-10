@@ -50,6 +50,9 @@ const ctx = {
 	// returns; route() keeps it here and the topbar Refresh button calls it
 	// after the shared status. Cleared on every navigation.
 	pageRefresh: null,
+	// Optional handoff for the page being opened, set by route() from the
+	// part after "?" in the hash. Empty for every ordinary navigation.
+	params: {},
 	async refresh() {
 		const [ status, info, hist, sms ] = await Promise.all([
 			api.maybe('fxs', 'status', {}, {}),
@@ -70,7 +73,13 @@ const ctx = {
 		this.missed = 0;
 		drawStatus();
 	},
-	go(id) { location.hash = '#/' + id; }
+	// Optional parameters after the page id, as in #/messages?number=...
+	// Pages that know about them read ctx.params; every other page ignores
+	// them, so existing routes and links keep working exactly as before.
+	go(id, params) {
+		const query = new URLSearchParams(params || {}).toString();
+		location.hash = '#/' + id + (query ? '?' + query : '');
+	}
 };
 
 let current = null;
@@ -239,6 +248,11 @@ async function route() {
 	const page = ALL.find(p => p.id === id) || ALL[0];
 	const content = document.getElementById('content');
 	if (!content) return;
+
+	// Anything after "?" is an optional handoff to the page being opened
+	// (Messages reads "number" from it); pages that do not look at ctx.params
+	// behave as they always have.
+	ctx.params = Object.fromEntries(new URLSearchParams(location.hash.split('?')[1] || ''));
 
 	for (const a of document.querySelectorAll('.nav-link[data-page]'))
 		a.classList.toggle('active', a.dataset.page === page.id);

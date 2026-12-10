@@ -3,7 +3,7 @@
 import * as api from '../api.js';
 import { h, clear, icon, card, pageHeader, button, iconButton, badge, busy, toast, confirm, modal, fmtTime, fmtAgo, empty } from '../ui.js';
 import { fieldset, V } from '../forms.js';
-import { digits } from '../calllog.js';
+import { digits, nameBook } from '../calllog.js';
 
 // GSM-7 basic set; anything else makes the SMS use UCS-2 (70 characters a part).
 const GSM = '@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà^{}\\[~]|€';
@@ -27,7 +27,7 @@ const ERR = {
 
 export default async function messages(ctx) {
 	const root = h('div');
-	let data = { messages: [] }, current = null, cfg = {};
+	let data = { messages: [] }, current = null, cfg = {}, fxs = {};
 
 	const threads = () => {
 		const map = new Map();
@@ -50,12 +50,14 @@ export default async function messages(ctx) {
 	};
 
 	const load = async () => {
-		const [ d, c ] = await Promise.all([
+		const [ d, c, f ] = await Promise.all([
 			api.call('aw1000-voice', 'sms_list', {}).catch(() => ({ modem: false, messages: [] })),
-			api.uci.get('aw1000_voice').catch(() => ({}))
+			api.uci.get('aw1000_voice').catch(() => ({})),
+			api.uci.get('fxs').catch(() => ({}))
 		]);
 		data = d;
 		cfg = c.sms || {};
+		fxs = f;
 		ctx.smsUnread = d.unread || 0;
 		ctx.redraw?.();
 	};
@@ -76,11 +78,39 @@ export default async function messages(ctx) {
 	};
 
 	const compose = (number = '') => {
+		// Suggestions come from the Phonebook (UCI "fxs" contacts); a picker
+		// entry is either a name or a number, and a chosen name is swapped for
+		// that contact's number. A number that is not in the Phonebook is left
+		// exactly as typed.
+		const book = nameBook(fxs);
+		const contacts = Object.values(fxs)
+			.filter(s => s['.type'] === 'contact' && s.name && s.number)
+			.map(s => ({ name: book(s.number) || s.name, number: s.number }))
+			.sort((a, b) => a.name.localeCompare(b.name));
+		const byName = new Map(contacts.map(c => [ c.name.toLowerCase(), c.number ]));
+		const seen = new Set();
+		const datalist = contacts.flatMap(c => [ c.name, c.number ]).filter(v => {
+			const k = /^[+0-9]+$/.test(v) ? digits(v) : v.toLowerCase();
+			if (seen.has(k)) return false;
+			seen.add(k);
+			return true;
+		});
+
 		const counter = h('div', { class: 'muted small' });
 		const fs = fieldset([
-			{ name: 'number', label: 'To', type: 'text', default: number, placeholder: '0771234567', validate: V.phoneRequired },
+			{ name: 'number', label: 'To', type: 'text', default: number, placeholder: '0771234567',
+				datalist: datalist.length ? datalist : null,
+				help: contacts.length ? 'Start typing a Phonebook name or number, or enter any number.' : null,
+				validate: V.phoneRequired },
 			{ name: 'text', label: 'Message', type: 'text', validate: v => !!v || 'Write a message' }
 		]);
+		const to = fs.el.querySelector('input');
+		const resolve = () => {
+			const hit = byName.get(to.value.trim().toLowerCase());
+			if (hit) to.value = hit;
+		};
+		to.addEventListener('input', resolve);
+		to.addEventListener('change', resolve);
 		const ta = h('textarea', { rows: 5, placeholder: 'Message', oninput: () => count() });
 		const count = () => {
 			const s = segments(ta.value);
@@ -190,6 +220,15 @@ export default async function messages(ctx) {
 	clear(root, h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Loading…'));
 	await load();
 	draw();
+	// The Phonebook "Send SMS" action hands a number over as #/messages?number=…
+	// Open the compose dialog with it and then drop the parameter, so a later
+	// refresh does not reopen the dialog.
+	const prefill = typeof ctx.params?.number === 'string' ? ctx.params.number : '';
+	if (prefill && /^#\/messages(?:[?]|$)/.test(location.hash)) {
+		compose(prefill);
+		delete ctx.params.number;
+		history.replaceState(null, '', location.pathname + location.search + '#/messages');
+	}
 	const timer = setInterval(async () => {
 		if (!document.body.contains(root)) { clearInterval(timer); return; }
 		const before = data.messages.length;

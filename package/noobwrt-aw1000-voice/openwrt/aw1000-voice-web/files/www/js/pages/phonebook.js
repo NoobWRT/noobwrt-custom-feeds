@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-import { h, card, pageHeader, badge } from '../ui.js';
+import { h, card, pageHeader, badge, iconButton } from '../ui.js';
 import { gridEditor, V } from '../forms.js';
 
 const RING = [ [ 'default', 'Default' ], [ 'standard', 'Standard' ], [ 'short', 'Short' ], [ 'double', 'Double' ] ];
@@ -23,7 +23,8 @@ export default async function phonebook(ctx) {
 					{ label: 'Name', render: s => h('strong', s.name || '—') },
 					{ label: 'Number', render: s => s.number },
 					{ label: 'Ring', render: s => (RING.find(r => r[0] === (s.ring || 'default')) || RING[0])[1] },
-					{ label: 'Do not disturb', render: s => s.priority === 'important' ? badge('Important', 'accent') : s.priority === 'never' ? badge('Never rings', 'bad') : badge('Normal') }
+					{ label: 'Do not disturb', render: s => s.priority === 'important' ? badge('Important', 'accent') : s.priority === 'never' ? badge('Never rings', 'bad') : badge('Normal') },
+					{ label: 'SMS', render: s => s.number ? iconButton('sms', 'Send SMS to ' + (s.name || s.number), () => ctx.go('messages', { number: s.number })) : null }
 				]
 			})),
 			card('Speed dial', h('p', { class: 'muted' }, 'Dial the code on the phone, like 1 then #, to call the number.'),

@@ -52,12 +52,24 @@ field() { ubus call fxs_sip status | sed -n "s/.*\"$1\": \"\\([^\"]*\\)\".*/\\1/
 sipp_run -sf $S/register.xml -p 5062 $PIXEL && ok "register_ok" || bad "register_ok"
 sipp_run -sf $S/register_bad.xml -p 5070 -s p1a2b3c -au p1a2b3c -ap wrongpassword12345678 && ok "wrong password gets 403" || bad "wrong password gets 403"
 
+: > $MSIP_FAKE/at.log
+sipp 127.0.0.1:5060 -sf $S/uas_decline.xml -p 5062 -m 1 -nostdin -timeout 20 -timeout_error >/dev/null 2>&1 &
+A=$!
+sleep 0.5
+clcc '+CLCC: 1,1,4,0,0,"0771234567",129'
+wait $A && ok "declined leg ends" || bad "declined leg ends"
+wait_at 'AT+CHUP' && ok "decline sends CHUP" || bad "decline sends CHUP"
+clcc ''
+sleep 0.6
+[ "$(state)" = idle ] && ok "idle after decline" || bad "idle after decline"
+
 i=0
 while [ $i -lt 4 ]; do sipp_run -sf $S/register_bad.xml -i 127.0.0.2 -p 5071 -s pa0b1c2 -au pa0b1c2 -ap wrongpassword12345678; i=$((i + 1)); done
 sipp_run -sf $S/register_bad.xml -i 127.0.0.2 -p 5071 -s pa0b1c2 -au pa0b1c2 -ap wrongpassword12345678
 if sipp_run -sf $S/register.xml -i 127.0.0.2 -p 5071 $LAPTOP; then bad "register_wrong_bans"; else ok "register_wrong_bans"; fi
 sipp_run -sf $S/register.xml -p 5064 $LAPTOP && ok "ban is per address" || bad "ban is per address"
 
+: > $MSIP_FAKE/at.log
 sipp 127.0.0.1:5060 -sf $S/uas_answer.xml -p 5062 -m 1 -nostdin -timeout 20 -timeout_error >/dev/null 2>&1 &
 A=$!
 sipp 127.0.0.1:5060 -sf $S/uas_ring.xml -p 5064 -m 1 -nostdin -timeout 20 -timeout_error >/dev/null 2>&1 &
@@ -70,6 +82,7 @@ wait_at ATA && ok "incoming_rings_two, first answer sends ATA" || bad "incoming_
 clcc '+CLCC: 1,1,0,0,0,"0771234567",129'
 wait $B && ok "other phone gets CANCEL" || bad "other phone gets CANCEL"
 sleep 0.6
+at_has AT+CHUP && bad "no CHUP when a leg answers" || ok "no CHUP when a leg answers"
 clcc ''
 wait $A && ok "network hangup sends BYE" || bad "network hangup sends BYE"
 sleep 0.6

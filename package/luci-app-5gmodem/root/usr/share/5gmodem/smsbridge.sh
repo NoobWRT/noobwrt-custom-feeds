@@ -127,8 +127,9 @@ if [ -z "$MM_MODEM_PATH" ] && [ -n "$_TGT_PATH" ]; then
 fi
 
 _via_mm() {
+	[ -n "$_MM_PORT" ] && return 0
 	[ "$(uci -q get 5gmodem.sms.sms_via_mm)" = "1" ] \
-		&& [ -x /usr/share/5gmodem/sms_tool_mm ] && _active_is_mm
+		&& [ -x "$RES/sms_tool_mm" ] && _active_is_mm
 }
 
 if [ "$1" = storage-options ]; then
@@ -149,7 +150,7 @@ fi
 
 _smstool() {
 	if _via_mm; then
-		echo /usr/share/5gmodem/sms_tool_mm
+		echo "$RES/sms_tool_mm"
 		return
 	fi
 	command -v sms_tool >/dev/null 2>&1 && echo /usr/bin/sms_tool || echo sms_tool
@@ -770,6 +771,15 @@ _port_is_mm() {
 _send_one() {
 	_so_port="$1"; _so_to="$2"; _so_txt="$3"
 	if [ "$4" = slow ]; then _so_tmm=60; _so_tat=45; else _so_tmm=20; _so_tat=15; fi
+	# A queued request carries its original path, independent of the current tab.
+	case "$_so_port" in
+		mm:*) _so_mmp="${_so_port#mm:}"
+			case "$_so_mmp" in ''|*[!0-9A-Za-z.:_-]*) return 1 ;; esac
+			MM_MODEM_PATH="$_so_mmp" _sms_run "$_so_tmm" "$RES/sms_tool_mm" -d "$_so_port" send "$_so_to" "$_so_txt"
+			_so_rc=$?
+			case "$_so_rc" in 124|137|143) return 4 ;; esac
+			return "$_so_rc" ;;
+	esac
 	_so_mm=""; _so_mmp=""
 	if _port_is_mm "$_so_port"; then
 		_so_mm=1
@@ -906,7 +916,10 @@ _q_send_one() {
 
 	_qs_to=$(_norm_num "$_qs_to")
 	[ -n "$_qs_port" ] || _qs_port=$(uci -q get "$CFG.sms.sendport")
-	[ -n "$_qs_port" ] && [ -c "$_qs_port" ] || return 1
+	case "$_qs_port" in
+		mm:?*) [ -x "$RES/sms_tool_mm" ] || return 1 ;;
+		*) [ -c "$_qs_port" ] || return 1 ;;
+	esac
 
 	_send_one "$_qs_port" "$_qs_to" "$_qs_txt" slow
 	_qs_rc=$?
@@ -917,7 +930,7 @@ _q_send_one() {
 	fi
 	[ "$_qs_rc" = 5 ] && return 3
 
-	if [ "$_qs_rc" != 0 ] && [ "$(uci -q get "$CFG.sms.send_inhibit_mm")" = "1" ] \
+	if [ "${_qs_port#mm:}" = "$_qs_port" ] && [ "$_qs_rc" != 0 ] && [ "$(uci -q get "$CFG.sms.send_inhibit_mm")" = "1" ] \
 	   && _port_is_mm "$_qs_port" && command -v mmcli >/dev/null 2>&1; then
 		_qs_uid=$(mmcli -L 2>/dev/null | sed -n "s|.*/Modem/\([0-9]*\).*|\1|p" | head -1)
 		[ -n "$_qs_uid" ] && _qs_uid=$(mmcli -m "$_qs_uid" 2>/dev/null \
@@ -1239,6 +1252,13 @@ if [ -n "$_openstick_sms" ] || hl_sms_web "$_TGT_SEC" "$PORT"; then
 	exit 0
 fi
 
+# Portless MM modems must never inherit a different modem's auto-detected TTY.
+_MM_PORT=""
+if _via_mm && { [ ! -c "$PORT" ] || [ "$(tty_usbpath "$PORT" 2>/dev/null)" != "$_TGT_PATH" ]; }; then
+	_MM_PORT="mm:$_TGT_PATH"
+	PORT="$_MM_PORT"
+	export MM_MODEM_PATH="$_TGT_PATH"
+fi
 [ -n "$PORT" ] || PORT=$(uci -q get 5gmodem.sms.readport)
 [ -n "$PORT" ] || PORT=$("$RES/detect.sh" 2>/dev/null)
 [ -n "$PORT" ] || [ "$BOX" = delete-run ] || { echo "[]"; exit 0; }
@@ -1246,7 +1266,7 @@ fi
 _SMS_SIM_ONLY=""
 case "$BOX" in
 	recv|unseen|sent|dump|status|archive-run|archive-why|delete|delete-start|delete-run)
-		if sms_sim_only_storage "$PORT" && ! _via_mm && ! _port_proxy_mm "$PORT"; then STORE=SM; _SMS_SIM_ONLY=1; fi ;;
+		if ! _via_mm && sms_sim_only_storage "$PORT" && ! _port_proxy_mm "$PORT"; then STORE=SM; _SMS_SIM_ONLY=1; fi ;;
 esac
 
 if [ "$BOX" = "queue-run" ]; then
@@ -1265,7 +1285,8 @@ _LIVE_HIT=""
 case "$BOX" in recv|unseen|archive-run) _live_bg && _live_fresh && _LIVE_HIT=1 ;; esac
 if [ "$BOX" = delete-run ]; then _AT_LOCKED=1
 elif [ -n "$_LIVE_HIT" ]; then _AT_LOCKED=0
-elif ! _via_mm && at_long_busy "$PORT"; then _AT_LOCKED=1
+elif [ -n "$_MM_PORT" ]; then _AT_LOCKED=0
+elif at_long_busy "$PORT"; then _AT_LOCKED=1
 else at_lock "$PORT" 15; _AT_LOCKED=$?; fi
 
 _ST_CACHE="/tmp/5gmodem/smsstatus_$(printf '%s' "$PORT" | tr -c 'A-Za-z0-9' '_')"
@@ -1288,8 +1309,8 @@ fi
 
 _sms_run() {
 	_sr_t="$1"; shift
-	if [ "$_AT_LOCK_HELD" != "$(basename "$PORT")" ] && command -v at_long_busy >/dev/null 2>&1 \
-	   && ! _via_mm && at_long_busy "$PORT"; then
+	if ! _via_mm && [ "$_AT_LOCK_HELD" != "$(basename "$PORT")" ] && command -v at_long_busy >/dev/null 2>&1 \
+	   && at_long_busy "$PORT"; then
 		return 1
 	fi
 	_sr_o=$(mktemp /tmp/5gmodem-smsrun.XXXXXX) || return 1
@@ -1305,7 +1326,7 @@ _sms_run() {
 	if kill -0 "$_sr_p" 2>/dev/null; then
 		kill -9 "$_sr_p" 2>/dev/null
 		_sr_rc=124
-		command -v _at_recover >/dev/null 2>&1 && _at_recover "$PORT"
+		[ -c "$PORT" ] && command -v _at_recover >/dev/null 2>&1 && _at_recover "$PORT"
 	else
 		wait "$_sr_p" 2>/dev/null; _sr_rc=$?
 	fi
@@ -1929,10 +1950,7 @@ _store_pick() {
 _cnmi_fix() {
 	_via_mm && return 0
 	[ -c "$PORT" ] || return 0
-	case "$(uci -q get "$CFG.$_TGT_SEC.vidpid")" in
-		413c:81d7|413c:81e0|413c:81e4|413c:81e6|413c:81d8|0489:e0b5|0489:e0b4) ;;
-		*) return 0 ;;
-	esac
+	[ "$(profile_get "$(uci -q get "$CFG.$_TGT_SEC.vidpid")" cnmi)" = 1 ] || return 0
 	_cf_mk="/tmp/5gmodem/cnmi_$(printf '%s' "$PORT" | tr -c 'A-Za-z0-9' '_')"
 	[ -f "$_cf_mk" ] && [ -z "$(find "$_cf_mk" -mmin +1 2>/dev/null)" ] && return 0
 	at_long_busy "$PORT" && return 0
@@ -2057,7 +2075,9 @@ case "$BOX" in
 			_dr_live=$(printf '%s\n' "$_dr_live" | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -rn)
 		fi
 		_dr_why=""
-		if [ -z "$PORT" ]; then
+		if _via_mm; then
+			_AT_LOCKED=0
+		elif [ -z "$PORT" ]; then
 			_dr_why=noport
 		else
 			_dr_try=0
@@ -2129,7 +2149,7 @@ case "$BOX" in
 		[ -n "$SND_TO" ] || { echo "no number" >&2; exit 2; }
 		SND_TO=$(_norm_num "$SND_TO")
 		if [ "$_AT_LOCKED" != 0 ] || \
-			{ [ -n "$_AT_LOCK_HELD" ] && [ "$_AT_LOCK_HELD" != "$(basename "$PORT")" ]; }; then
+			{ ! _via_mm && [ -n "$_AT_LOCK_HELD" ] && [ "$_AT_LOCK_HELD" != "$(basename "$PORT")" ]; }; then
 			if _q_enqueue "$SND_TO" "$SND_TXT" "$PORT"; then
 				echo "sms queued: port is busy, will send when possible"
 				exit 0

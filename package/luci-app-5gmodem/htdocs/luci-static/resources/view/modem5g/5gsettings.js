@@ -761,7 +761,7 @@ function pvZapret(rank) {
 // fill keeps its transition the way the real card does
 function pvSpeed() {
 	var num = function(cls, ico, dir) {
-		return E('span', { 'style': 'display:inline-flex;align-items:center;gap:.15em' }, [
+		return E('span', { 'class': 'netpri-st-pair' }, [
 			E('span', { 'class': 'netpri-st-num ' + cls }), pvImg(ico, 'netpri-st-arrow ' + dir) ]);
 	};
 	var card = pvCard('netpri-st', [
@@ -1087,7 +1087,7 @@ if (L.env && L.env.standalone && typeof L.env.renderWebSettings === 'function') 
 return view.extend({
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40200, [ extip, healthform, modemtabs, mutil ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40204, [ extip, healthform, modemtabs, mutil ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {

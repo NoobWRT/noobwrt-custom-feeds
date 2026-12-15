@@ -261,23 +261,26 @@ function paintIpRow(kind) {
 	var val = document.getElementById(v4 ? 'modemip' : 'modemip6');
 	if (!row || !val) { return; }
 	var local = _ipLast[kind];
-	if (!local) { row.style.display = 'none'; return; }
-	var st = extip.state(_extScope);
+	// The empty scope belongs to the router's default route, not this modem.
+	var st = _extScope ? extip.state(_extScope) : {};
 	var ext = v4 ? st.ip : st.ip6;
+	if (!local && !ext) { row.style.display = 'none'; return; }
 	var src = v4 ? st.src : st.src6;
 	var country = v4 || st.cc6 == null ? st.cc : st.cc6;
 	var srcTxt = src ? (' (' + src + ')') : '';
 	var same = !!(ext && ext === local);
-	val.classList.toggle('has-ext', !!(ext && !same));
+	val.classList.toggle('has-ext', !!(local && ext && !same));
 	row.style.display = '';
 	// Called twice per poll tick: keep the nodes (and an open tooltip) when nothing changed.
-	if (sameRender(val, [ local, ext || '', country || '', srcTxt ].join('|'))) { return; }
+	if (sameRender(val, [ local || '', ext || '', country || '', srcTxt ].join('|'))) { return; }
 	var extEl = function(tip) {
 		return E('span', { 'class': 'tginfo-extip', 'data-tooltip': tip },
 			extip.withFlag(ext, country));
 	};
 	var kids;
-	if (!ext) {
+	if (!local) {
+		kids = [ extEl(_('External address as seen from the internet%s').format(srcTxt)) ];
+	} else if (!ext) {
 		kids = [ E('span', { 'class': 'tginfo-locip' }, local) ];
 	} else if (same) {
 		kids = [ extEl(_('The address is public: the interface has exactly what the internet sees%s').format(srcTxt)) ];
@@ -292,6 +295,18 @@ function paintIpRow(kind) {
 }
 
 function applyExtIp() { paintIpRow('v4'); paintIpRow('v6'); }
+
+function updateIpRows(json) {
+	var iface = json.iface && json.iface !== '-' ? json.iface : '';
+	if (iface !== _extScope) {
+		if (_extScope) { extip.unwatch(_extScope); }
+		_extScope = iface;
+	}
+	if (_extScope) { extip.watch(_extScope); }
+	_ipLast.v4 = (json.ipaddr  && json.ipaddr  != '-') ? json.ipaddr  : '';
+	_ipLast.v6 = (json.ipaddr6 && json.ipaddr6 != '-') ? json.ipaddr6 : '';
+	applyExtIp();
+}
 
 function SIMdata(data) {
 	var sdata = {};
@@ -1152,13 +1167,8 @@ function renderDebugBtn(json) {
 	}, _('debug')));
 }
 
-var HL_DEBUG_ON = { '19d2:0581': 1, '19d2:0536': 1 };
-var HL_DEBUG_CAN = { '19d2:1557': 1, '19d2:0558': 1 };
-
 function hilinkHasDebug(json) {
-	var vp = String(json.vidpid || '');
-	if (json.can_debug === false || HL_DEBUG_ON[vp]) { return false; }
-	return !vp || vp.indexOf('12d1:') === 0 || !!HL_DEBUG_CAN[vp];
+	return json.can_debug !== false && (!json.vidpid || json.web_debug === 'enable');
 }
 
 // A mode-only response sets a static band note. Keep the controls visible
@@ -1359,7 +1369,7 @@ function reloadWhenDebugReady(tries) {
 	if (pageModemPath) { _rdArgs.push('for=' + pageModemPath); }
 	L.resolveDefault(fs.exec_direct('/usr/share/5gmodem/5gmodem.sh', _rdArgs), '').then(function(out) {
 		var ready = false;
-		try { var j = JSON.parse(out || '{}'); ready = ((String(j.backend || '').toLowerCase() !== 'hilink') && (j.at_debug === '1')) || !!HL_DEBUG_ON[String(j.vidpid || '')]; } catch (e) {}
+		try { var j = JSON.parse(out || '{}'); ready = ((String(j.backend || '').toLowerCase() !== 'hilink') && (j.at_debug === '1')) || j.web_debug === 'ready'; } catch (e) {}
 		if (ready || tries >= 18) { window.location.reload(); }
 		else { window.setTimeout(function() { reloadWhenDebugReady(tries + 1); }, 3000); }
 	});
@@ -2308,17 +2318,7 @@ function applyMetrics(json) {
 						}
 					}
 
-					if (json.iface) {
-						if (json.iface !== _extScope) {
-							extip.unwatch(_extScope);
-							_extScope = json.iface;
-						}
-						extip.watch(_extScope);
-					}
-					_ipLast.v4 = (json.ipaddr  && json.ipaddr  != '-') ? json.ipaddr  : '';
-					_ipLast.v6 = (json.ipaddr6 && json.ipaddr6 != '-') ? json.ipaddr6 : '';
-					paintIpRow('v4');
-					paintIpRow('v6');
+					updateIpRows(json);
 
 					if (document.getElementById('modem')) {
 						var view = document.getElementById("modem");
@@ -2730,7 +2730,7 @@ simDialog: baseclass.extend({
 	
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40200, [ bandsui, extip, modemtabs, mutil, netpri, healthform, netarrange, mobileview ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40204, [ bandsui, extip, modemtabs, mutil, netpri, healthform, netarrange, mobileview ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {

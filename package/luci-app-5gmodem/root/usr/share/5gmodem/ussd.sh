@@ -80,7 +80,7 @@ _wait_reg() {
 }
 
 _need3g() {
-	_u3_p=$(uci -q get "$CFG.@5gmodem[0].active_modem")
+	_u3_p="${1:-$(uci -q get "$CFG.@5gmodem[0].active_modem")}"
 	_u3_s="m_$(echo "$_u3_p" | sed 's/[^A-Za-z0-9]/_/g')"
 	_u3_n=$(uci -q get "$CFG.$_u3_s.ussd_3g" 2>/dev/null)
 	if [ -z "$_u3_n" ]; then
@@ -104,15 +104,63 @@ _mm_is_cs() {
 }
 
 _mm_restore() {
-	_mr_al=$(printf '%s' "$2" | sed -n 's/^allowed: *\([^;]*\);.*/\1/p' | sed 's/, */|/g')
-	_mr_pr=$(printf '%s' "$2" | sed -n 's/.*preferred: *//p')
-	[ -n "$_mr_al" ] || return 0
-	case "$_mr_pr" in
-		''|none) mmcli -m "$1" --set-allowed-modes="$_mr_al" >/dev/null 2>&1 ;;
-		*) mmcli -m "$1" --set-allowed-modes="$_mr_al" --set-preferred-mode="$_mr_pr" >/dev/null 2>&1 ;;
-	esac
-	_mr_if=$(uci -q get "$CFG.$(secname "$(active_path)").network" 2>/dev/null)
-	[ -n "$_mr_if" ] && ifup "$_mr_if" >/dev/null 2>&1
+	local al pr
+	al=$(printf '%s' "$MMCM" | sed -n 's/^allowed: *\([^;]*\);.*/\1/p' | sed 's/, */|/g')
+	pr=$(printf '%s' "$MMCM" | sed -n 's/.*preferred: *//p')
+	if [ -n "$MMSW" ] && [ -n "$al" ] && [ "$("$RES/modemswitch.sh" mmindex "$MMPATH" 2>/dev/null)" = "$MMID" ]; then
+		case "$pr" in
+			''|none) mmcli -m "$MMID" --set-allowed-modes="$al" ;;
+			*) mmcli -m "$MMID" --set-allowed-modes="$al" --set-preferred-mode="$pr" ;;
+		esac >/dev/null 2>&1 || logger -t 5gmodem "ussd: failed to restore modem mode"
+	fi
+	[ -z "$MMIF" ] || ifup "$MMIF" >/dev/null 2>&1
+	MMSW=""; MMIF=""
+}
+
+_mm_switch_3g() {
+	local snapshot iface
+	[ -n "$MMPATH" ] && [ "$("$RES/modemswitch.sh" mmindex "$MMPATH" 2>/dev/null)" = "$MMID" ] || return 1
+	snapshot=$(mmcli -m "$MMID" -K 2>/dev/null) || return 1
+	printf '%s\n' "$snapshot" | grep -q 'supported-modes\.value\[[0-9]*\] *: *allowed: 3g; preferred: none' || return 1
+	MMCM=$(printf '%s\n' "$snapshot" | sed -n 's/^modem\.generic\.current-modes *: *//p')
+	# Never change modes without a way back.
+	printf '%s\n' "$MMCM" | grep -Eq '^allowed: (any|[2-5]g(, *[2-5]g)*); preferred: (none|[2-5]g)$' || return 1
+	_st running switching
+	iface=$(uci -q get "$CFG.$(secname "$MMPATH").network" 2>/dev/null)
+	# Guard the disconnect too. Only bring back an interface we actually stopped.
+	trap '_mm_restore' EXIT
+	trap 'exit 143' INT TERM HUP
+	if mm_iface_up_for "$iface" "$MMPATH" "$snapshot"; then
+		MMIF="$iface"
+		ifdown "$iface" >/dev/null 2>&1 || return 1
+		sleep 1
+		[ "$("$RES/modemswitch.sh" mmindex "$MMPATH" 2>/dev/null)" = "$MMID" ] || return 1
+	fi
+	MMSW=1
+	mmcli -m "$MMID" --set-allowed-modes=3g >/dev/null 2>&1
+}
+
+_native_ussd() {
+	local tag="$1" err_def="$2"
+	shift 2
+	mkdir -p /tmp/5gmodem
+	exec 6>"$LOCK.$tag"
+	flock -n 6 || { echo '{"error":"busy"}'; exit 2; }
+	_st running sending
+	(
+		if _ussd_json=$("$@"); then
+			_ussd_more=false
+			[ "$(jsonfilter -s "$_ussd_json" -e '@.actionRequired')" != true ] || _ussd_more=true
+			_ussd_reply=$(jsonfilter -s "$_ussd_json" -e '@.reply')
+			_st done "" ',"native":"'"$tag"'","out":"'"$(_b64 "$_ussd_reply")"'","err":"","continue":'"$_ussd_more"
+		else
+			_ussd_err=$(jsonfilter -s "$_ussd_json" -e '@.error')
+			[ -n "$_ussd_err" ] || _ussd_err="$err_def"
+			_st done "" ',"native":"'"$tag"'","out":"","err":"'"$(_b64 "$_ussd_err")"'","continue":false'
+		fi
+	) </dev/null >/dev/null 2>&1 &
+	echo '{"status":"running","stage":"sending"}'
+	exit 0
 }
 
 case "$1" in
@@ -120,22 +168,8 @@ send|reply|cancel)
 	_ussd_path=$(active_path)
 	if [ -n "$_ussd_path" ] && openstick_netdev "/sys/bus/usb/devices/$_ussd_path" >/dev/null; then
 		case "$1" in send) _ussd_action=initiate ;; reply) _ussd_action=respond ;; cancel) _ussd_action=cancel ;; esac
-		mkdir -p /tmp/5gmodem
-		exec 6>"$LOCK.openstick"
-		flock -n 6 || { echo '{"error":"busy"}'; exit 2; }
-		_st running sending
-		(
-			if _ussd_json=$("$RES/openstick.sh" "$_ussd_path" ussd "$_ussd_action" "$2"); then
-				_ussd_more=false
-				[ "$(jsonfilter -s "$_ussd_json" -e '@.actionRequired')" != true ] || _ussd_more=true
-				_ussd_reply=$(jsonfilter -s "$_ussd_json" -e '@.reply')
-				_st done "" ',"native":"openstick","out":"'"$(_b64 "$_ussd_reply")"'","err":"","continue":'"$_ussd_more"
-			else
-				_st done "" ',"native":"openstick","out":"","err":"'"$(_b64 'Modem rejected or did not answer the USSD request')"'","continue":false'
-			fi
-		) </dev/null >/dev/null 2>&1 &
-		echo '{"status":"running","stage":"sending"}'
-		exit 0
+		_native_ussd openstick "Modem rejected or did not answer the USSD request" \
+			"$RES/openstick.sh" "$_ussd_path" ussd "$_ussd_action" "$2"
 	fi
 	if [ -r "$RES/mt60-web.sh" ] && [ -r "$RES/mt60-ussd.sh" ] && [ "$(active_path 2>/dev/null)" = mt60 ]; then
 		. "$RES/mt60-web.sh"
@@ -144,6 +178,19 @@ send|reply|cancel)
 			mkdir -p /tmp/5gmodem
 			mt60_ussd_dispatch "$@"
 			exit $?
+		fi
+	fi
+	if command -v secname >/dev/null 2>&1 && command -v uci >/dev/null 2>&1; then
+		_u_sec=$(secname "$_ussd_path")
+		_u_at=$(uci -q get "$CFG.$_u_sec.at_port")
+		if [ -n "$_ussd_path" ] && [ ! -c "$_u_at" ] && [ "$(uci -q get "$CFG.$_u_sec.kind")" = hilink ]; then
+			_u_hl=$(uci -q get "$CFG.$_u_sec.hl_api")
+			[ -n "$_u_hl" ] || _u_hl=$("$RES/hilink.sh" probe "$_ussd_path" 2>/dev/null | jsonfilter -e '@.classify' 2>/dev/null)
+			if [ "$_u_hl" = zte ]; then
+				case "$1" in send) _ussd_action=initiate ;; reply) _ussd_action=respond ;; cancel) _ussd_action=cancel ;; esac
+				_native_ussd zte "Modem rejected or did not answer the USSD request" \
+					"$RES/hilink.sh" zteussd "$_ussd_action" "$2" "$_ussd_path"
+			fi
 		fi
 	fi ;;
 esac
@@ -173,21 +220,19 @@ mm)
 	fi
 	_st running sending
 	(
-		MMSW=""
-		if [ "$3" = initiate ] && [ "$(_need3g)" = 1 ] && ! _mm_is_cs "$(_mm_act "$2")" \
-		   && mmcli -m "$2" -K 2>/dev/null | grep -q 'supported-modes\.value\[[0-9]*\] *: *allowed: 3g; preferred: none'; then
-			MMCM=$(mmcli -m "$2" -K 2>/dev/null | sed -n 's/^modem\.generic\.current-modes *: *//p')
-			_st running switching
-			if mmcli -m "$2" --set-allowed-modes=3g >/dev/null 2>&1; then
-				MMSW=1
-				trap '_mm_restore "$2" "$MMCM"' EXIT INT TERM
+		MMSW=""; MMIF=""; MMCM=""; MMID="$2"; MMPATH=$(active_path)
+		if [ "$3" = initiate ] && [ "$(_need3g "$MMPATH")" = 1 ] && ! _mm_is_cs "$(_mm_act "$2")"; then
+			if _mm_switch_3g; then
 				logger -t 5gmodem "ussd: modem $2 switched to 3G for the request (was: $MMCM)"
 				_w=0
 				while [ "$_w" -lt "$REG_WAIT" ]; do
-					sleep 2; _w=$((_w + 2))
 					_mm_is_cs "$(_mm_act "$2")" && break
+					sleep 2; _w=$((_w + 2))
 				done
 				_mm_is_cs "$(_mm_act "$2")" || logger -t 5gmodem "ussd: no 3G registration within ${REG_WAIT}s - sending the request as is"
+			else
+				_mm_restore
+				trap - EXIT INT TERM HUP
 			fi
 			_st running sending
 		fi
@@ -197,9 +242,12 @@ mm)
 			ERR=$(cat /tmp/5gmodem/ussd.err 2>/dev/null)
 			rm -f /tmp/5gmodem/ussd.err
 			[ "$3" = initiate ] && [ "$_try" -lt 2 ] || break
-			case "$ERR" in *Aborted*|*"terminated by network"*) : ;; *) break ;; esac
+			case "$ERR" in
+				*"a session is already active"*|*"Aborted"*|*"terminated by network"*) : ;;
+				*) break ;;
+			esac
 			_try=$((_try + 1))
-			logger -t 5gmodem "ussd: network aborted the request, retry $_try"
+			logger -t 5gmodem "ussd: retrying request after session error (try $_try)"
 			_st running retrying
 			mmcli -m "$2" --timeout=8 --3gpp-ussd-cancel >/dev/null 2>&1
 			[ "$_try" = 2 ] && mmcli -m "$2" -e >/dev/null 2>&1
@@ -208,8 +256,8 @@ mm)
 		if [ -n "$MMSW" ]; then
 			mmcli -m "$2" --timeout=8 --3gpp-ussd-cancel >/dev/null 2>&1
 			_st running restoring
-			_mm_restore "$2" "$MMCM"
-			trap - EXIT INT TERM
+			_mm_restore
+			trap - EXIT INT TERM HUP
 		fi
 		_st done "" ',"out":"'"$(_b64 "$OUT")"'","err":"'"$(_b64 "$ERR")"'"'
 	) >/dev/null 2>&1 </dev/null &

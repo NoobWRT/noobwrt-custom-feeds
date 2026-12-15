@@ -77,13 +77,10 @@ mm_index_for_path() {
 	command -v mmcli >/dev/null 2>&1 || return 1
 	for m in $(mmcli -L 2>/dev/null | grep -oE '/Modem/[0-9]+' | grep -oE '[0-9]+$'); do
 		_mk=$(mmcli -m "$m" -K 2>/dev/null)
-		d=$(printf '%s\n' "$_mk" | sed -n 's/^modem\.generic\.device *: *//p' | xargs)
-		case "$d" in */"$1") echo "$m"; return 0 ;; esac
-		case "$d" in
-			/*) ;;
-			*) d=$(printf '%s\n' "$_mk" | sed -n 's/^modem\.generic\.physdev *: *//p' | xargs)
-			   case "$d" in */"$1") echo "$m"; return 0 ;; esac ;;
-		esac
+		for d in $(printf '%s\n' "$_mk" | sed -n -e 's/^modem\.generic\.device *: *//p' \
+				-e 's/^modem\.generic\.physdev *: *//p'); do
+			mm_path_matches "$d" "$1" && { echo "$m"; return 0; }
+		done
 	done
 	return 1
 }
@@ -223,8 +220,6 @@ save_to() {
 	uci -q commit "$CFG"
 }
 
-HILINK_IDS="12d1:14dc 12d1:14db 1bbb:0196 19d2:0581 19d2:0536 1286:4e31"
-
 _esim_state() {
 	_ee=$(uci -q get "$CFG.$1.esim_show")
 	case "$_ee" in
@@ -311,11 +306,17 @@ ussdsupport)
 	_p=$(active_path)
 	_s=$(secname "$_p")
 	_us_at=$(uci -q get "$CFG.$_s.at_port")
+	_us_native=""
 	if [ "$(uci -q get "$CFG.$_s.kind")" = "hilink" ] \
 	   && ! { [ -n "$_us_at" ] && [ -c "$_us_at" ]; }; then
-		printf '{"supported":0,"reason":"no_at_port","model":"%s"}\n' \
-			"$(uci -q get "$CFG.$_s.model")"
-		exit 0
+		_us_hl=$(uci -q get "$CFG.$_s.hl_api")
+		[ -n "$_us_hl" ] || _us_hl=$("$RES/hilink.sh" probe "$_p" 2>/dev/null | jsonfilter -e '@.classify' 2>/dev/null)
+		if [ "$_us_hl" != zte ]; then
+			printf '{"supported":0,"reason":"no_at_port","model":"%s"}\n' \
+				"$(uci -q get "$CFG.$_s.model")"
+			exit 0
+		fi
+		_us_native=',"native":"zte"'
 	fi
 	_v=""
 	command -v ussd_supported_for >/dev/null 2>&1 && _v=$(ussd_supported_for \
@@ -330,8 +331,8 @@ ussdsupport)
 
 	_rat=$(printf '%s' "$_snap" | jsonfilter -e '@.mode' 2>/dev/null)
 
-	printf '{"supported":%s,"sms_only":%s,"registration":"%s","rat":"%s","model":"%s"}\n' \
-		"${_v:-1}" "$_smsonly" "$_reg" "$_rat" "$(uci -q get "$CFG.$_s.model")"
+	printf '{"supported":%s,"sms_only":%s,"registration":"%s","rat":"%s","model":"%s"%s}\n' \
+		"${_v:-1}" "$_smsonly" "$_reg" "$_rat" "$(uci -q get "$CFG.$_s.model")" "$_us_native"
 	;;
 
 save)
@@ -758,7 +759,15 @@ autosetup)
 		for _p in $("$RES/listmodems.sh" 2>/dev/null | jsonfilter -e '@[*].path' 2>/dev/null); do
 			_s=$(secname "$_p")
 			_n=$(uci -q get "$CFG.$_s.network")
-			if [ "$(uci -q get "$CFG.$_s.kind")" = "hilink" ] \
+			_kind=$(uci -q get "$CFG.$_s.kind")
+			case "$_kind" in
+				''|tether) restore_web_dhcp "$_p" "$_s" "$_n" && continue ;;
+				hilink) if usb_has_wdm "$_p"; then
+					TARGETS="$TARGETS $_p"
+					continue
+				fi ;;
+			esac
+			if [ "$_kind" = hilink ] \
 			   && [ "$(uci -q get "$CFG.$_s.at_debug")" != "0" ] \
 			   && [ -z "$("$RES/listmodems.sh" 2>/dev/null | jsonfilter -e "@[@.path=\"$_p\"].tty[0]" 2>/dev/null)" ]; then
 				TARGETS="$TARGETS $_p"
@@ -1178,6 +1187,12 @@ webpass)
 
 mmindex)
 	mm_index_for_path "${2:-$(active_path)}"
+	;;
+
+uiprofile)
+	case "$2" in ????:????) ;; *) exit 1 ;; esac
+	profile_resolve "usb/${2%:*}${2#*:}" | grep -E '^(fibocom|web_debug)='
+	:
 	;;
 
 wdmdrv)

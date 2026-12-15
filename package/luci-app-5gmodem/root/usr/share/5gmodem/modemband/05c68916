@@ -1,0 +1,139 @@
+_BAND_VIA=mmcli
+_MM8916_PATH="${_AMP:-$(active_modem 2>/dev/null)}"
+_MMIDX=""
+case "$_MM8916_PATH" in
+	*.remoteproc) _MMIDX=$(/usr/share/5gmodem/modemswitch.sh mmindex "$_MM8916_PATH" 2>/dev/null) ;;
+esac
+case "$_MMIDX" in *[!0-9]*) _MMIDX="" ;; esac
+
+# One snapshot for all getters. Re-resolve the selected path before writing:
+# a modem can disappear or be re-enumerated while waiting for the write lock.
+_mm8916_read() {
+	_MM8916_K=""
+	[ -n "$_MMIDX" ] && _MM8916_K=$(mmcli -m "$_MMIDX" -K 2>/dev/null) || { _MM8916_K=""; return 1; }
+	[ -n "$_MM8916_K" ]
+}
+
+_mm8916_target() {
+	[ -n "$_MMIDX" ] && [ "$(/usr/share/5gmodem/modemswitch.sh mmindex "$_MM8916_PATH" 2>/dev/null)" = "$_MMIDX" ]
+}
+
+_mm8916_read || :
+
+getinfo() {
+	_m=$(uci -q get "5gmodem.m_$(echo "$_MM8916_PATH" | sed 's/[^A-Za-z0-9]/_/g').model" 2>/dev/null)
+	[ -n "$_m" ] || _m=$(printf '%s\n' "$_MM8916_K" | sed -n 's/^modem\.generic\.model *: *//p' | head -1)
+	echo "${_m:-Qualcomm MSM8916}"
+}
+
+_mm8916_list() {
+	printf '%s\n' "$_MM8916_K" | awk -F '[[:space:]]*:[[:space:]]*' -v key="modem.generic.$1." '
+		index($1, key) == 1 {
+			field = substr($1, length(key) + 1)
+			if (field == "length") { total = $2; counted = 1 }
+			if (field !~ /^value\[[0-9]+\]$/) next
+			if (seen[$1]++ || $2 !~ /^[a-z0-9-]+$/ || $2 == "unknown" || $2 == "any") bad = 1
+			bands[++n] = $2
+		}
+		END {
+			if (!n || bad || (counted && n != total)) exit 1
+			for (i = 1; i <= n; i++) print bands[i]
+		}'
+}
+
+_mm_band_nums() {
+	_mm8916_list "$1" | sed -n "s/^$2-\([0-9]*\)\$/\1/p" | sort -nu | xargs
+}
+
+_mm8916_set() {
+	local rat="$1" want="$2" supported current band full="" actual
+	_mm8916_target && _mm8916_read || return 1
+	supported=$(_mm_band_nums supported-bands "$rat")
+	[ -n "$supported" ] || return 1
+	[ "$want" != default ] || want="$supported"
+	case "$want" in ''|*[!0-9\ ]*) return 1 ;; esac
+	for band in $want; do
+		case " $supported " in *" $band "*) ;; *) return 1 ;; esac
+		full="${full}${full:+|}$rat-$band"
+	done
+	[ -n "$full" ] || return 1
+	# ModemManager replaces the entire list, including other radio technologies.
+	current=$(_mm8916_list current-bands) || return 1
+	for band in $current; do
+		case "$band" in "$rat"-*) ;; *) full="$full|$band" ;; esac
+	done
+	mmcli -m "$_MMIDX" "--set-current-bands=$full" || return 1
+	_mm8916_read || return 1
+	actual=$(_mm8916_list current-bands) || return 1
+	[ "$(printf '%s\n' "$actual" | sort -u)" = "$(printf '%s\n' "$full" | tr '|' '\n' | sort -u)" ]
+}
+
+getsupportedbands() {
+	_mm_band_nums supported-bands eutran
+}
+
+getbands() {
+	_mm_band_nums current-bands eutran
+}
+
+setbands() {
+	_mm8916_set eutran "$1"
+}
+
+bands3g_style() { echo mask; }
+
+getsupportedbands3g() {
+	_mm_band_nums supported-bands utran
+}
+
+getbands3g() {
+	_mm_band_nums current-bands utran
+}
+
+setbands3g() {
+	_mm8916_set utran "$1"
+}
+
+getsupportedmodes() {
+	local modes result=""
+	modes=$(printf '%s\n' "$_MM8916_K" | sed -n 's/^modem\.generic\.supported-modes\.value\[[0-9]*\] *: *allowed: *\([^;]*\);.*/\1/p')
+	printf '%s\n' "$modes" | grep -Eq '3g.*4g|4g.*3g|^any$' && result="1:Auto"
+	printf '%s\n' "$modes" | grep -qx 3g && result="${result}${result:+ }2:3G"
+	printf '%s\n' "$modes" | grep -qx 4g && result="${result}${result:+ }4:4G"
+	echo "$result"
+}
+
+getmode() {
+	_gm_al=$(printf '%s\n' "$_MM8916_K" \
+		| sed -n 's/^modem\.generic\.current-modes *: *allowed: *\([^;]*\).*/\1/p' | head -1 | tr -d ' ')
+	case "$_gm_al" in
+		3g) echo 2 ;;
+		4g) echo 4 ;;
+		any|*3g*4g*|*4g*3g*) echo 1 ;;
+		*) return 1 ;;
+	esac
+}
+
+setmode() {
+	_mm8916_target && _mm8916_read || return 1
+	case " $(getsupportedmodes) " in *" $1:"*) ;; *) return 1 ;; esac
+	_sm_sec="m_$(echo "$_MM8916_PATH" | sed 's/[^A-Za-z0-9]/_/g')"
+	_sm_if=$(uci -q get "5gmodem.$_sm_sec.network" 2>/dev/null)
+	case "$1" in
+		1) _sm_a=any ;;
+		2) _sm_a="3g" ;;
+		4) _sm_a="4g" ;;
+		*) return 1 ;;
+	esac
+	mmcli -m "$_MMIDX" --set-allowed-modes="$_sm_a" || return 1
+	_mm8916_read && [ "$(getmode)" = "$1" ] || return 1
+	if [ -n "$_sm_if" ] && [ "$(uci -q get "network.$_sm_if.proto" 2>/dev/null)" = "modemmanager" ]; then
+		if [ "$1" = 1 ]; then
+			uci -q delete "network.$_sm_if.allowedmode" 2>/dev/null
+		else
+			uci -q set "network.$_sm_if.allowedmode=$_sm_a"
+		fi
+		uci -q delete "network.$_sm_if.preferredmode" 2>/dev/null
+		uci -q commit network 2>/dev/null
+	fi
+}

@@ -658,6 +658,10 @@ function smsViaMM() {
 	return !proto || proto === 'auto' || mutil.isMMProto(proto);
 }
 
+function smsCanSend(port) {
+	return !!port || isFg360SmsModem() || isOpenStickSmsModem() || smsViaMM();
+}
+
 // Short transport label for the header badge.
 function sms_transport() {
 	var p = uci.get('5gmodem', '@5gmodem[0]', 'active_modem') || '';
@@ -804,7 +808,7 @@ function lsSet(k, v) { try { window.localStorage.setItem(k, v); } catch (e) {} }
 return view.extend({
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40200, [ editors, smssettings, modemtabs, mutil ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40204, [ editors, smssettings, modemtabs, mutil ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {
@@ -1747,7 +1751,7 @@ return view.extend({
 				}
 				var port = uci.get('5gmodem', 'sms', 'sendport') || '';
 				if (phn.length < 3) { ui.addNotification(null, E('p', _('Please enter phone number')), 'info'); return; }
-				if (!port && !isFg360SmsModem() && !isOpenStickSmsModem()) { ui.addNotification(null, E('p', _('Please set the port for communication with the modem')), 'info'); return; }
+				if (!smsCanSend(port)) { ui.addNotification(null, E('p', _('Please set the port for communication with the modem')), 'info'); return; }
 				if (text.length < 1) { ui.addNotification(null, E('p', _('Please enter a message text')), 'info'); return; }
 				c.setBusy(true);
 				c.status.innerHTML = '';
@@ -1785,7 +1789,7 @@ return view.extend({
 			return uci.load('5gmodem').then(function() {
 				var port = uci.get('5gmodem', 'sms', 'sendport') || '';
 				var dx = (uci.get('5gmodem', 'sms', 'delay') || 0) * 1000;
-				if (!port && !isFg360SmsModem() && !isOpenStickSmsModem()) { ui.addNotification(null, E('p', _('Please set the port for communication with the modem')), 'info'); return; }
+				if (!smsCanSend(port)) { ui.addNotification(null, E('p', _('Please set the port for communication with the modem')), 'info'); return; }
 				if (text.length < 1) { ui.addNotification(null, E('p', _('Please enter a message text')), 'info'); return; }
 				var xs = smsBook.slice(), log = '';
 				var pre = E('pre', { 'class': 'tg-sms-log' }, '');

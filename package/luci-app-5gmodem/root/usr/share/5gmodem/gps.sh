@@ -27,6 +27,7 @@ gnss_parse_nmea() {
 		return sprintf("%.6f", v)
 	}
 	{ sub(/\*[0-9A-Fa-f][0-9A-Fa-f][ \t]*$/, ""); t = substr($1, 4, 3); tk = substr($1, 2, 2) }
+	/^\+ELCSSAT: *0 *$/ { empty_sky = 1; next }
 	$1 == "$PELCSLOC" {
 		if ($2 ~ /^-?[0-9]+\.[0-9]+$/ && $3 ~ /^-?[0-9]+\.[0-9]+$/ && !($2 + 0 == 0 && $3 + 0 == 0)) {
 			elat = sprintf("%.6f", $2); elon = sprintf("%.6f", $3)
@@ -98,8 +99,14 @@ gnss_parse_nmea() {
 		if (al != "") print "alt=" al
 		if (sp != "") print "speed=" sp
 		if (co != "") print "course=" co
-		if (su != "") print "sats=" su
-		if (n > 0) print "inview=" n
+		# FM350 sends ELCSSAT: 0 instead of GSV when it sees no satellites.
+		# Require an explicit no-fix epoch and prefer any positive readings.
+		if (empty_sky && q != "" && q == 0 && !n && !su) {
+			print "sats=0"; print "inview=0"
+		} else {
+			if (su != "") print "sats=" su
+			if (n > 0) print "inview=" n
+		}
 		if (hd != "") print "hdop=" hd
 		# Across midnight, wait for an RMC from the same date instead of stamping a GGA with the previous date.
 		if (dt != "" && tm ~ /^[0-9]{6}$/ && (tm == rt || (gq > 0 && rt ~ /^[0-9]{6}$/ && tm > rt))) print "utc=20" substr(dt, 5, 2) "-" substr(dt, 3, 2) "-" substr(dt, 1, 2) "T" substr(tm, 1, 2) ":" substr(tm, 3, 2) ":" substr(tm, 5, 2) "Z"
@@ -254,6 +261,7 @@ gnss_parse_mm_status() {
 		printf '%s\n' "$_pms_c" | grep -qx "$_pms_x" && _pms_s="$_pms_s $_pms_x"
 	done
 	echo "mmsrc=${_pms_s# }"
+	if printf '%s\n' "$_pms_e" | grep -qx gps-nmea; then echo "mmnmea=1"; fi
 	if printf '%s\n' "$_pms_e" | grep -qxE 'gps-(nmea|raw)'; then echo "state=on"; else echo "state=off"; fi
 }
 
@@ -277,7 +285,15 @@ gnss_parse_mm() {
 		la = r["lat"] + 0; lo = r["lon"] + 0; al = r["alt"] + 0
 		rok = num(r["lat"]) && num(r["lon"]) && la >= -90 && la <= 90 && lo >= -180 && lo <= 180
 		ra = num(r["alt"]) && al > -2000 && al < 100000
-		if (n["fix"] == "0" || (n["lat"] == "" && !rok)) { print "fix=0"; exit }
+		if (n["fix"] == "0" || (n["lat"] == "" && !rok)) {
+			print "fix=0"
+			# GSA can predate the no-fix GGA/RMC retained by MM.
+			if (n["inview"] != "" || n["sats"] != "") print "sats=0"
+			if (n["inview"] != "") print "inview=" n["inview"]
+			if (n["hdop"] != "") print "hdop=" n["hdop"]
+			if (n["utc"] != "") print "utc=" n["utc"]
+			exit
+		}
 		if (n["lat"] == "") {
 			print "fix=" (ra ? 3 : 2)
 			printf "lat=%.6f\nlon=%.6f\n", la, lo
@@ -339,6 +355,7 @@ fi
 _K=$(printf '%s' "${_sec:-none}" | tr -c 'A-Za-z0-9_\n' '_')
 CAPS="$TD/gnss_caps_$_K"
 LAST="$TD/gnss_last_$_K.json"
+OS_RETRY="$TD/gnss_osretry_$_K"
 
 _at() { at_query "$_atp" "$1" "${2:-6}" 8; }
 
@@ -528,7 +545,7 @@ _mm_status() {
 			echo "mmidx=$_ms_i"
 			return 0
 		fi
-		rm -f "$TD/gnss_mmidx_$_K"
+		rm -f "$TD/gnss_mmidx_$_K" "$TD/gnss_mmgsv_$_K"
 	done
 	return 1
 }
@@ -541,7 +558,38 @@ _mm_setup() {
 		[ "$1" = on ] && _mu_a="$_mu_a --location-enable-$_mu_x" || _mu_a="$_mu_a --location-disable-$_mu_x"
 	done
 	[ -n "$_mu_a" ] || return 1
-	_mm -m "$_mu_i" $_mu_a | grep -q 'successfully setup'
+	rm -f "$TD/gnss_mmgsv_$_K"
+	_mm -m "$_mu_i" $_mu_a | grep -q 'successfully setup' || return 1
+	[ "$1" = on ] && _mm -m "$_mu_i" --location-set-gps-refresh-rate=2 >/dev/null 2>&1
+	return 0
+}
+
+# Only opt-in LOC profiles may change the NMEA mask. Raw-only receivers
+# and transient empty reads do not need a QMI write.
+_mm_enable_gsv() {
+	local _catalog_dir="$RES/modem" marker="$TD/gnss_mmgsv_$_K" idx="$1" prev stamp now
+	case "$_TGT" in *.remoteproc) ;; *) return 1 ;; esac
+	[ "$(_kv "$_ms" mmnmea)" = 1 ] || return 1
+	if [ -s "$marker" ]; then
+		read -r prev stamp < "$marker"
+		if [ "$prev" = "$idx" ]; then
+			case "$stamp" in done) return 1 ;; ''|*[!0-9]*) ;; *)
+				now=$(date +%s)
+				[ "$now" -lt "$stamp" ] || [ "$((now - stamp))" -ge 60 ] || return 1 ;;
+			esac
+		fi
+	fi
+	[ -r "$_catalog_dir/catalog.sh" ] || return 1
+	. "$_catalog_dir/catalog.sh"
+	[ "$(profile_get "$_vp" mm_gsv)" = 1 ] || return 1
+	printf '%s' "$_mm_o" | jsonfilter -e '@.modem.location.gps.nmea[*]' 2>/dev/null |
+		grep -q '^\$G[A-Z][A-Z][A-Z][A-Z],' || return 1
+	if _q --loc-set-nmea-types="gga|rmc|gsa|gsv|vtg" >/dev/null 2>&1; then
+		echo "$idx done" > "$marker"
+		return 0
+	fi
+	echo "$idx $(date +%s)" > "$marker"
+	return 1
 }
 
 # USB GNSS receiver that is not a modem -> "port family how" (how: explicit|auto).
@@ -575,6 +623,7 @@ _usbgps() {
 # (docs/modems/android-phones.md#gnss). On/off is our own choice in gps_on: the phone's
 # location switch is not touched.
 _android() { [ "$_kind" = tether ] && command -v android_tether_path >/dev/null 2>&1 && android_tether_path "$_TGT"; }
+_openstick() { [ "$_kind" = tether ] && command -v openstick_netdev >/dev/null 2>&1 && openstick_netdev "$SYS/bus/usb/devices/$_TGT" >/dev/null; }
 _android_fix() {
 	command -v android_cells_ready >/dev/null 2>&1 || . "$RES/android.sh"
 	_as=$(android_cells_ready "$_TGT") || return 1
@@ -616,6 +665,25 @@ _qwant_set() {
 	uci -q commit 5gmodem
 }
 
+_openstick_power() {
+	local _result _enabled
+	_result=$("$RES/openstick.sh" "$_TGT" "gps-$1" 2>/dev/null) || return 1
+	[ "$(jsonfilter -s "$_result" -e '@.ok' 2>/dev/null)" = true ] || return 1
+	_enabled=$(jsonfilter -s "$_result" -e '@.enabled' 2>/dev/null)
+	case "$1:$_enabled" in on:true|off:false|on:|off:) return 0 ;; *) return 1 ;; esac
+}
+
+_openstick_restore() {
+	local _age
+	_qwant || return 1
+	if [ -f "$OS_RETRY" ]; then
+		_age=$(( $(date +%s) - $(date -r "$OS_RETRY" +%s 2>/dev/null || echo 0) ))
+		[ "$_age" -ge 0 ] && [ "$_age" -lt 60 ] && return 1
+	fi
+	: > "$OS_RETRY"
+	_openstick_power on
+}
+
 _caps() {
 	# the cache belongs to one modem: another modem on the same USB port gets a fresh probe
 	# (the usb hotplug script 71-5gmodem-resolve drops these files as well)
@@ -624,6 +692,7 @@ _caps() {
 		_current_family=$(_family_hint)
 		if [ "$(sed -n 's/^vp=//p' "$CAPS" | head -n 1)" = "$_vp" ] \
 			&& grep -qE '^(sup=1|confirmed=1)$' "$CAPS" \
+			&& { [ "$_cached_family" = openstick ] || ! _openstick; } \
 			&& { { [ "$_cached_family" != compal ] && [ "$_current_family" != compal ]; } || [ "$_cached_family" = "$_current_family" ]; }; then
 			cat "$CAPS"; return
 		fi
@@ -644,6 +713,36 @@ _caps() {
 	if [ "$_kind" = hilink ]; then printf '%s\n' "sup=0" "fam=" "loc=" "modes=" "reboot=0" "hw=" "lock=" "outport="; return; fi
 	if _android; then
 		printf '%s\n' "sup=1" "fam=android" "loc=android" "modes=cold" "reboot=0" "hw=" "lock=" "outport="
+		return
+	fi
+	if _openstick; then
+		_og=$("$RES/openstick.sh" "$_TGT" gps-status 2>/dev/null)
+		if [ -n "$_og" ] && [ "$(jsonfilter -s "$_og" -e '@.supported' 2>/dev/null)" = true ]; then
+			_c="sup=1
+fam=openstick
+loc=openstick
+modes=
+reboot=0
+hw=
+lock=
+outport=
+vp=$_vp"
+			printf '%s\n' "$_c" > "$CAPS"; rm -f "$CAPS.neg"
+			printf '%s\n' "$_c"
+			return
+		fi
+		_c="sup=0
+fam=openstick
+loc=
+modes=
+reboot=0
+hw=
+lock=
+outport=
+vp=$_vp"
+		# The bridge also returns supported=false while MM is starting.
+		printf '%s\n' "$_c" > "$CAPS.neg"
+		printf '%s\n' "$_c" 'pending=1'
 		return
 	fi
 	_fam=$(_family_hint)
@@ -830,13 +929,37 @@ _status() {
 			[ -n "$_um" ] && _d="$_d
 utc=$(date -u -d "@$((_um / 1000))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"
 		fi
+	elif [ "$(_kv "$_c" loc)" = openstick ]; then
+		_src=mm
+		_og=$("$RES/openstick.sh" "$_TGT" gps-status 2>/dev/null)
+		if [ "$(jsonfilter -s "$_og" -e '@.supported' 2>/dev/null)" = true ]; then
+			case "$(jsonfilter -s "$_og" -e '@.enabled' 2>/dev/null)" in
+				true) _st=on; rm -f "$OS_RETRY" ;;
+				false) _st=off; _og=""; _openstick_restore && _st=on ;;
+			esac
+			if [ "$_st" = on ] && [ -n "$_og" ]; then
+				_ol=$(printf '%s' "$_og" | jsonfilter -e '@.location' 2>/dev/null)
+				[ -n "$_ol" ] && _d=$(printf '%s' "$_ol" | gnss_parse_mm)
+			fi
+		else
+			rm -f "$CAPS"
+		fi
 	elif [ "$(_kv "$_c" loc)" = mm ]; then
 		_src=mm
 		if _ms=$(_mm_status); then
 			_st=$(_kv "$_ms" state)
 			# MM forgets the setup on its own restart and on a modem restart: the stored choice brings it back
 			[ "$_st" = off ] && _qwant && _mm_setup on && _st=on
-			[ "$_st" = on ] && _d=$(_mm -m "$(_kv "$_ms" mmidx)" -J --location-get | gnss_parse_mm)
+			if [ "$_st" = on ]; then
+				_mi=$(_kv "$_ms" mmidx)
+				_mm_o=$(_mm -m "$_mi" -J --location-get)
+				if ! printf '%s' "$_mm_o" | grep -q 'GSV' && _mm_enable_gsv "$_mi"; then
+					sleep 2
+					_mm_next=$(_mm -m "$_mi" -J --location-get)
+					[ -z "$_mm_next" ] || _mm_o=$_mm_next
+				fi
+				_d=$(printf '%s' "$_mm_o" | gnss_parse_mm)
+			fi
 		else
 			# MM let the modem go (other protocol, modem gone): probe again next time
 			rm -f "$CAPS"
@@ -935,7 +1058,8 @@ _fm_urc_read() {
 	_at 'AT+ELCSNMEACFG=0' >/dev/null
 	at_unlock
 	# +ELCSLOC (the ready position) goes along as a "$PELCSLOC," line for gnss_parse_nmea
-	tr -d '\r' < "$_fu_o" | sed -n -e 's/^+ELCSNMEA: *"\(\$G[^"]*\)".*/\1/p' -e 's/^+ELCSLOC: */$PELCSLOC,/p' | tail -n 60
+	tr -d '\r' < "$_fu_o" | sed -n -e 's/^+ELCSNMEA: *"\(\$G[^"]*\)".*/\1/p' \
+		-e 's/^+ELCSLOC: */$PELCSLOC,/p' -e '/^+ELCSSAT: *0 *$/p' | tail -n 60
 	rm -f "$_fu_o"
 }
 
@@ -966,6 +1090,16 @@ _power() {
 		rm -f "$TD/gnss_awl_$_K"
 		if [ "$_v" = 1 ]; then _android_wl add; else _android_wl del; fi
 		_reply 1 "$1"; return
+	fi
+	if [ "$(_kv "$_c" loc)" = openstick ]; then
+		if _openstick_power "$1"; then
+			if [ "$1" = on ]; then _qwant_set 1; else _qwant_set 0; fi
+			rm -f "$OS_RETRY" "$LAST"
+			_reply 1 "$1"
+		else
+			_reply 0 "modem refused"
+		fi
+		return
 	fi
 	if [ "$(_kv "$_c" loc)" = mm ]; then
 		# the choice is kept like the QMI session: the next poll after a restart enables it again

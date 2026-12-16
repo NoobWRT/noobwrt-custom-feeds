@@ -2268,10 +2268,28 @@ hl_web_metrics() {
 	hl_brovi "$1"
 }
 
+# Match the firmware from this modem's snapshot. A failed HTTP probe must
+# never permanently switch SMS transport for a USB slot.
+hl_web_sms_disabled() {
+	local vid port path snap fw
+	vid=$(uci -q get "5gmodem.$1.vidpid")
+	port=$(uci -q get "5gmodem.$1.at_port")
+	[ -c "$port" ] || return 1
+	path=$(uci -q get "5gmodem.$1.path")
+	[ -n "$path" ] && [ "$(tty_usbpath "$port" 2>/dev/null)" = "$path" ] || return 1
+	snap="/tmp/5gmodem/metrics_$(snap_key "$path").json"
+	[ -s "$snap" ] || return 1
+	fw=$(jsonfilter -i "$snap" -e '@.firmware' 2>/dev/null)
+	[ -n "$fw" ] && [ "$(profile_resolve "usb/${vid%:*}${vid#*:}" "" "$fw" "" "" "" "" cnmi)" = store ] || return 1
+	HL_SMS_AT="$port"
+}
+
 hl_sms_web() {
+	HL_SMS_AT=""
 	[ "$(uci -q get "5gmodem.$1.kind")" = hilink ] || return 1
-	case "$2" in hilink|[0-9]*.[0-9]*.[0-9]*.[0-9]*) return 0 ;; esac
 	case "$(uci -q get "5gmodem.$1.vidpid")" in 12d1:*) return 0 ;; esac
+	hl_web_sms_disabled "$1" && return 1
+	case "$2" in hilink|[0-9]*.[0-9]*.[0-9]*.[0-9]*) return 0 ;; esac
 	hl_web_metrics "$1" && return 0
 	local port
 	port=$(uci -q get "5gmodem.$1.at_port")

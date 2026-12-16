@@ -170,6 +170,66 @@ zx_battery() { return 1; }
         self.assertEqual(len(requests), 3)
         self.assertFalse(any(req['data'].get('goformId') == ['REBOOT_DEVICE'] for req in requests))
 
+    def test_demo_webs_ip_session_retries_failure_on_ussd_initiation(self):
+        result, requests, _ = self.run_action(
+            "printf '%s' '-' > \"$CACHE_DIR/ztestok_192_0_2_1_1_2\"\n"
+            "_zte_login_jar() { return 0; }\n"
+            "_zte_post_auth 192.0.2.1 'goformId=USSD_PROCESS&USSD_operator=ussd_send&notCallback=true' 1-2",
+            [{'body': {'result': 'failure'}}, {'body': {'result': 'success'}}],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r['data']['goformId'] for r in requests], [['USSD_PROCESS'], ['USSD_PROCESS']])
+
+    def test_ip_session_failure_never_replays_sms_or_a_reply(self):
+        for form in ('SEND_SMS', 'DELETE_SMS', 'USSD_PROCESS&USSD_operator=ussd_reply'):
+            result, requests, _ = self.run_action(
+                "printf '%s' '-' > \"$CACHE_DIR/ztestok_192_0_2_1_1_2\"\n"
+                "_zte_login_jar() { return 0; }\n"
+                f"_zte_post_auth 192.0.2.1 'goformId={form}&notCallback=true' 1-2",
+                [{'body': {'result': 'failure'}}],
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(len(requests), 1)
+
+    def test_late_ussd_result_is_polled_without_resending(self):
+        setup = (SHARE / 'zte-ext.sh').read_text() + """
+_hl_path() { echo 1-2; }
+_addr_for() { echo 192.0.2.1; }
+_zte_urlenc() { echo test; }
+secname() { echo m_1_2; }
+uci() { :; }
+sleep() { :; }
+jsafe() { echo "$1"; }
+zte_ussd initiate test 1-2
+"""
+        result, calls, _ = self.run_action(setup, [{'body': body} for body in [
+            {'net_select': 'NETWORK_auto'}, {'result': 'success'}, {'ussd_write_flag': '99'},
+            {'ussd_write_flag': '16'}, {'ussd_data': 'ok', 'ussd_dcs': '15'},
+        ]])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['reply'], 'ok')
+        self.assertEqual(sum('goformId' in r['data'] for r in calls), 1)
+
+    def test_zte_sms_send_confirmation(self):
+        source = function('zte_sms_send', 'hilink.sh') + r'''
+_hl_path() { echo 1-2; }
+_addr_for() { echo 192.0.2.1; }
+_zte_login() { :; }
+_zte_ucs2hex() { echo 0061; }
+_zte_smstime() { echo '00;+00'; }
+_zte_urlenc() { echo "$1" | sed 's/;/%3B/g; s/+/%2B/g'; }
+_zte_post_auth() { case "$2" in *'sms_time=00%3B%2B00&'*) echo success ;; *) return 1 ;; esac; }
+_zte_get() { echo "$STATUS"; }
+_zj() { [ "$1" = '{}' ] || echo "$1"; }
+uptime_s() { echo 1; }
+sleep() { :; }
+zte_sms_send '+000' test 1-2
+'''
+        for status, expected in [('3', True), ('2', False), ('1', False), ('', False), ('{}', True)]:
+            result = shell(source, dict(os.environ, STATUS=status))
+            self.assertEqual(result.returncode == 0, expected, result.stderr)
+            self.assertIs(json.loads(result.stdout)['success'], expected)
+
     def test_legacy_control_keeps_its_request_format(self):
         result, requests, _ = self.run_action(
             '_zte_set 192.0.2.1 goformId=REBOOT_DEVICE "" 1-2',
@@ -353,6 +413,119 @@ zx_wan_stats 1-1
         self.assertEqual(lines[2], {'actionRequired': False, 'reply': 'Бал'})
         mode_posts = [r['data'].get('BearerPreference', [''])[0] for r in requests if 'BearerPreference' in r['data']]
         self.assertEqual(mode_posts, ['WCDMA_AND_LTE', 'WCDMA_AND_LTE', 'NETWORK_auto'])
+
+    def test_offline_mode_retry_is_scoped_and_restores_data(self):
+        source = (SHARE / 'zte-ext.sh').read_text() + r'''
+_addr_for() { echo 192.0.2.1; }
+_zte_get_auth() { echo "$2"; }
+_zj() {
+    case "$2" in
+        result) echo "$1" ;;
+        wa_inner_version) echo "$FW" ;;
+        ppp_status) if [ "$1" = ppp_status ]; then echo "$AFTER"; else echo "$BEFORE"; fi ;;
+    esac
+}
+_zte_post_auth() {
+    key=$(echo "$2" | cut -d'&' -f1 | cut -d= -f2)
+    echo "$key" >> "$LOG"
+    case "$key" in
+        SET_BEARER_PREFERENCE) echo "$REASON"; return 1 ;;
+        DISCONNECT_NETWORK) return "$STOP" ;;
+    esac
+}
+sleep() { :; }
+zte_setmode 4 1-2
+'''
+        write, stop, start = 'SET_BEARER_PREFERENCE', 'DISCONNECT_NETWORK', 'CONNECT_NETWORK'
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / 'calls'
+            for overrides, expected in [
+                    ({'FW': 'OTHER'}, [write]), ({'REASON': 'unauthorized'}, [write]),
+                    ({'BEFORE': 'ppp_connecting'}, [write]), ({'REASON': ''}, [write]),
+                    ({'STOP': '1'}, [write, stop]), ({'AFTER': ''}, [write, stop, start]),
+                    ({}, [write, stop, write, start])]:
+                log.write_text('')
+                env = dict(os.environ, FW='OLAX_F90_TEST', REASON='failure', STOP='0',
+                           BEFORE='ppp_connected', AFTER='ppp_disconnected', LOG=str(log))
+                result = shell(source, {**env, **overrides})
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(log.read_text().splitlines(), expected)
+
+    def test_olax_f90_metrics_and_disconnect_mode_retry(self):
+        hilink = (SHARE / 'hilink.sh').read_text()
+        ext = (SHARE / 'zte-ext.sh').read_text()
+        m_end = hilink.index('\n}\n', hilink.index('zte_metrics_json() {')) + 3
+        metrics_fn = hilink[hilink.index('zte_metrics_json() {'):m_end]
+        helpers = (
+            "_hl_path() { echo 1-2; }\n"
+            "_hl_ctx() { _HC_A=192.0.2.1; _HC_D=''; _HC_S=''; }\n"
+            "_addr_for() { echo 192.0.2.1; }\n"
+            "_web_identity() { :; }\n"
+            "_vidpid_for() { echo 19d2:0536; }\n"
+            "olax_mt60_usb() { return 1; }\n"
+            "zx_debug_usable() { return 1; }\n"
+            "zx_battery() { :; }\n"
+            "usb_web_profile() { USB_WEB_MODE=''; }\n"
+            "sig_percent() { echo 80; }\n"
+            "secname() { echo m_1_2; }\n"
+            "uci() { echo ''; }\n"
+            "_human() { printf '%s' \"$1\"; }\n"
+            "_zte_urlenc() { printf '%s' \"$1\"; }\n"
+            "jsafe() { printf '%s' \"$1\"; }\n"
+        )
+        m_setup = (SHARE / 'extip-common.sh').read_text() + helpers + ext + "\n" + metrics_fn + "\nzte_metrics_json 1-2\n"
+        m_res, _, _ = self.run_action(m_setup, [{
+            'body': {
+                'modem_main_state': 'modem_init_complete',
+                'ppp_status': 'ppp_connected',
+                'network_type': 'LTE',
+                'network_provider_fullname': 'TestNet',
+                'lte_rsrp': '-85',
+                'rssi': '-60',
+                'wa_inner_version': 'OLAX_F90_P42U17_06',
+                'ziccid': '8900000000000000001',
+                'wan_ipaddr': '198.51.100.10',
+                'ipv6_wan_ipaddr': '2001:db8::10',
+                'imei': '123456789012345',
+                'sim_imsi': '001010123456789',
+            }
+        }])
+        self.assertEqual(m_res.returncode, 0, m_res.stderr)
+        metrics = json.loads(m_res.stdout.strip())
+        self.assertEqual(metrics['modem'], 'Olax F90')
+        self.assertEqual(metrics['iccid'], '8900000000000000001')
+        self.assertEqual(metrics['ipaddr'], '198.51.100.10')
+        self.assertEqual(metrics['ipaddr6'], '2001:db8::10')
+
+        rd = {'RD': 'R1', 'wa_inner_version': 'W', 'cr_version': 'C'}
+        s_setup = helpers + ext + "\nzte_setmode 2 1-2\n"
+        s_res, s_reqs, _ = self.run_action(s_setup, [
+            {'body': {'net_select': 'Only_LTE', 'net_priority': 'LTE_preferred', 'ppp_status': 'ppp_connected',
+                      'wa_inner_version': 'OLAX_F90_TEST'}},
+            {'body': {'result': 'failure'}},
+            self.challenge(),
+            self.success(),
+            {'body': rd},
+            {'body': {'result': 'failure'}},
+            {'body': rd},
+            {'body': {'result': 'success'}},
+            {'body': {'ppp_status': 'ppp_disconnected'}},
+            {'body': rd},
+            {'body': {'result': 'success'}},
+            {'body': rd},
+            {'body': {'result': 'success'}},
+        ])
+        self.assertEqual(s_res.returncode, 0, s_res.stderr)
+        self.assertEqual(json.loads(s_res.stdout.strip()), {'success': True})
+        goforms = [r['data'].get('goformId', [''])[0] for r in s_reqs if 'goformId' in r['data']]
+        self.assertEqual(goforms, [
+            'SET_BEARER_PREFERENCE',
+            'LOGIN',
+            'SET_BEARER_PREFERENCE',
+            'DISCONNECT_NETWORK',
+            'SET_BEARER_PREFERENCE',
+            'CONNECT_NETWORK',
+        ])
 
 
 if __name__ == '__main__':

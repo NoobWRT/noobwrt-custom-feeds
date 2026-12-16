@@ -1038,7 +1038,7 @@ zte_metrics_json() {
 	_HLP=$(_hl_path "$1")
 	_hl_ctx "$_HLP" || return 1
 	_a="$_HC_A"
-	_zm_cmd="modem_main_state,ppp_status,network_type,network_provider,network_provider_fullname,signalbar,lte_rsrp,lte_rsrq,lte_rssi,lte_snr,rssi,rscp,ecio,cell_id,lac_code,rmcc,rmnc,hmcc,hmnc,wan_ipaddr,imei,msisdn,sim_imsi,iccid,wa_inner_version,cr_version,wan_apn,lte_pci,lte_band,wan_active_band,hardware_version,battery_vol_percent,battery_charging,realtime_time,realtime_rx_bytes,realtime_tx_bytes,nv_rsrp,nv_rsrq,nv_sinr,nv_pci,nv_arfcn,mcc,mnc,tac_code,rsrq,Z_SINR"
+	_zm_cmd="modem_main_state,ppp_status,network_type,network_provider,network_provider_fullname,signalbar,lte_rsrp,lte_rsrq,lte_rssi,lte_snr,rssi,rscp,ecio,cell_id,lac_code,rmcc,rmnc,hmcc,hmnc,wan_ipaddr,ipv6_wan_ipaddr,imei,msisdn,sim_imsi,iccid,ziccid,wa_inner_version,cr_version,wan_apn,lte_pci,lte_band,wan_active_band,hardware_version,battery_vol_percent,battery_charging,realtime_time,realtime_rx_bytes,realtime_tx_bytes,nv_rsrp,nv_rsrq,nv_sinr,nv_pci,nv_arfcn,mcc,mnc,tac_code,rsrq,Z_SINR"
 	_z_mt60=""
 	if olax_mt60_usb "$_HLP"; then
 		_z_mt60=1
@@ -1138,13 +1138,17 @@ zte_metrics_json() {
 	_imei=$(_zj "$_r" imei)
 	_imsi=$(_zj "$_r" sim_imsi)
 	_iccid=$(_zj "$_r" iccid)
+	[ -n "$_iccid" ] || _iccid=$(_zj "$_r" ziccid)
 	_fw=$(_zj "$_r" wa_inner_version)
 	[ -n "$_fw" ] || _fw=$(_zj "$_r" cr_version)
 	_phone=$(_zj "$_r" msisdn)
 	_mfm=$(printf '%s' "$_fw" | grep -oE 'MF[0-9]+[A-Za-z]*' | head -1 | sed 's/V$//')
 	[ -n "$_mfm" ] || _mfm=$(_zj "$_r" hardware_version | grep -oE 'MF[0-9]+[A-Za-z]*' | head -1 | sed 's/V$//')
 	case "$_fw" in
-		*_OLAX_*) _model="Olax"; [ -n "$_mfm" ] || _mfm=$(printf '%s' "$_fw" | grep -oE '^[A-Z]{1,4}[0-9]+' | head -1) ;;
+		OLAX_*|*_OLAX_*)
+			_model="Olax"
+			[ -n "$_mfm" ] || _mfm=$(printf '%s' "$_fw" | sed -n 's/.*OLAX_\([A-Za-z][0-9][A-Za-z0-9]*\).*/\1/p')
+			[ -n "$_mfm" ] || _mfm=$(printf '%s' "$_fw" | grep -oE '^[A-Z]{1,4}[0-9]+' | head -1) ;;
 	esac
 	# OEM clones without "MF" in the strings: the model is the head of hardware_version
 	# (GW510U-MB_B -> GW510-U, the name AT+CGMM reports).
@@ -1276,6 +1280,17 @@ ZX_EOF
 			esac
 		fi ;;
 	esac
+	_wanip6=""
+	if [ "$_pps" = ppp_connected ]; then
+		[ ! -r "$RES/extip-common.sh" ] || . "$RES/extip-common.sh"
+		[ -z "$_HC_D" ] || _wanip6=$(_global6_for "$_HC_D")
+		if [ -z "$_wanip6" ]; then
+			_zw6=$(_zj "$_r" ipv6_wan_ipaddr)
+			case "$_zw6" in
+				[23]???:*) [ "$(_parse6 "$_zw6")" = "$_zw6" ] && _wanip6="$_zw6" ;;
+			esac
+		fi
+	fi
 	_reg=0
 	if [ "$_pps" = "ppp_connected" ]; then
 		if [ -n "$_mcc" ] && [ "$_mcc" = "$(_zj "$_r" hmcc)" ]; then _reg=1; else _reg=5; fi
@@ -1313,6 +1328,7 @@ ZX_EOF
 	printf '"pci":"%s","pband":"%s","enbid":"%s",' "$_zpci" "$_zpband" "$_zenb"
 	[ -n "$_zearfcn" ] && printf '"earfcn":"%s",' "$_zearfcn"
 	printf '"ipaddr":"%s",' "$_wanip"
+	[ -n "$_wanip6" ] && printf '"ipaddr6":"%s",' "$_wanip6"
 	case "$_ntype:$_lac" in *LTE*:[0-9A-Fa-f]*) _ztd=$(printf '%d' "0x$_lac" 2>/dev/null) && [ "$_ztd" -gt 0 ] && printf '"tac_dec":"%s",' "$_ztd" ;; esac
 	_zapn=$(_zj "$_r" wan_apn)
 	[ -n "$_zapn" ] && printf '"iface_apn":"%s",' "$(jsafe "$_zapn")"
@@ -1792,7 +1808,7 @@ sms_send() {
 <Content>$(_xesc "$_t")</Content><Length>${#_t}</Length><Reserved>1</Reserved><Date>$_d</Date>" "$3")
 	case "$_r" in
 		*'<response>OK</response>'*) echo '{"success":true}' ;;
-		*) printf '{"success":false,"code":"%s"}\n' "$(printf '%s' "$_r" | xval code)" ;;
+		*) printf '{"success":false,"code":"%s"}\n' "$(printf '%s' "$_r" | xval code)"; return 1 ;;
 	esac
 }
 
@@ -1959,18 +1975,39 @@ _zte_smstime() {
 }
 
 zte_sms_send() {
-	[ -n "$1" ] && [ -n "$2" ] || { echo '{"error":"no number or text"}'; return 1; }
+	[ -n "$(printf '%s' "$1" | tr -d ' \t\r\n')" ] && [ -n "$2" ] || { echo '{"error":"no number or text"}'; return 1; }
 	_zd_p=$(_hl_path "$3")
 	_zd_a=$(_addr_for "$_zd_p") || { echo '{"success":false}'; return 1; }
 	_zte_login "$_zd_a" "$_zd_p" >/dev/null 2>&1
-	_zd_n=$(printf '%s' "$1" | sed 's/+/%2B/g')
+	_zd_n=$(_zte_urlenc "$1")
 	_zd_b=$(_zte_ucs2hex "$2")
+	_zd_t=$(_zte_urlenc "$(_zte_smstime)")
 	_zd_r=$(_zte_post_auth "$_zd_a" \
-		"goformId=SEND_SMS&notCallback=true&Number=$_zd_n&sms_time=$(_zte_smstime)&MessageBody=$_zd_b&ID=-1&encode_type=UNICODE" "$_zd_p")
-	case "$_zd_r" in
-		*success*) echo '{"success":true}' ;;
-		*) printf '{"success":false,"code":"%s"}\n' "$(_zj "$_zd_r" result)" ;;
-	esac
+		"goformId=SEND_SMS&notCallback=true&Number=$_zd_n&sms_time=$_zd_t&MessageBody=$_zd_b&ID=-1&encode_type=UNICODE" "$_zd_p")
+	if [ "$?" != 0 ] || [ "$(_zj "$_zd_r" result)" != success ]; then
+		printf '{"success":false,"code":"%s"}\n' "$(jsafe "$(_zj "$_zd_r" result)")"
+		return 1
+	fi
+	_zd_i=0
+	_zd_start=$(uptime_s)
+	while [ "$_zd_i" -lt 20 ] && [ "$(( $(uptime_s) - _zd_start ))" -lt 20 ]; do
+		sleep 1
+		_zd_status=$(_zte_get "$_zd_a" "sms_cmd_status_info&sms_cmd=4&nomd" "$_zd_p") || break
+		[ -n "$_zd_status" ] || break
+		case "$(_zj "$_zd_status" sms_cmd_status_result)" in
+			3) echo '{"success":true}'; return 0 ;;
+			2) echo '{"success":false,"code":"cmd"}'; return 1 ;;
+			'')
+				# Older firmware only acknowledges the POST. Never turn
+				# a lost reply after a pending status into success.
+				if [ "$_zd_i" = 0 ] && [ "$(printf '%s' "$_zd_status" | tr -d '[:space:]')" = '{}' ]; then
+					echo '{"success":true}'; return 0
+				fi ;;
+		esac
+		_zd_i=$((_zd_i + 1))
+	done
+	echo '{"success":false,"code":"unconfirmed"}'
+	return 1
 }
 
 zte_sms_delete() {
@@ -2107,7 +2144,7 @@ tenda_sms_send() {
 	_td_r=$(_tenda_set "$_td_a" sendSms \
 		"{\"sendSms\":{\"phone\":\"$_td_n\",\"content\":\"$(_zte_ucs2hex "$2")\",\"encode_type\":\"$_td_e\",\"id\":\"-1\",\"time\":\"$(date +%s)\"}}" "$_td_p")
 	if _tenda_ok "$_td_r"; then echo '{"success":true}'; else
-		printf '{"success":false,"code":"%s"}\n' "$(_zj "$_td_r" errCode)"; fi
+		printf '{"success":false,"code":"%s"}\n' "$(_zj "$_td_r" errCode)"; return 1; fi
 }
 
 tenda_sms_markread() {
@@ -2470,6 +2507,13 @@ _zte_post_auth() {
 			if [ "$status" != 125 ]; then
 				case "$(_zj "$_zpa_r" result)" in
 					unauthorized|not_login) ;;
+					failure)
+						# IP sessions can still read net_select after login expires.
+						case "$2" in
+							goformId=USSD_PROCESS\&USSD_operator=ussd_send\&*)
+								[ "$(cat "$CACHE_DIR/ztestok_$(_sk "$1" "$3")" 2>/dev/null)" = "-" ] && [ "$status" = 0 ] ;;
+							*) false ;;
+						esac || { printf '%s' "$_zpa_r"; return 1; } ;;
 					*) printf '%s' "$_zpa_r"; return 1 ;;
 				esac
 			fi ;;
@@ -3217,12 +3261,14 @@ case "$1" in
 			asr) asr_sms_send "$2" "$3" "$4" ;;
 			zte|mt60|yota-zte) if _is_tenda "$4"; then tenda_sms_send "$2" "$3" "$4"; else zte_sms_send "$2" "$3" "$4"; fi ;;
 			*) sms_send "$2" "$3" "$4" ;;
-		esac ;;
+		esac
+		exit $? ;;
 	smsdel)      case "$(_web_api "$3")" in
 			asr) asr_sms_delete "$2" "$3" ;;
 			zte|mt60|yota-zte) if _is_tenda "$3"; then tenda_sms_delete "$2" "$3"; else zte_sms_delete "$2" "$3"; fi ;;
 			*) sms_delete "$2" "$3" ;;
-		esac ;;
+		esac
+		exit $? ;;
 	smsmarkread) case "$(_web_api "$3")" in
 			asr) asr_sms_markread "$2" "$3" ;;
 			zte|mt60|yota-zte) if _is_tenda "$3"; then tenda_sms_markread "$2" "$3"; else echo '{"success":true}'; fi ;;
@@ -3256,7 +3302,7 @@ case "$1" in
 			ztesetbands3g) zte_setbands_3g "$2" "$3"; exit $? ;;
 			zteussd)       zte_ussd "$2" "$3" "$4"; exit $? ;;
 			zgetmode)      zte_getmode "$2" ;;
-			zsetmode)      zte_setmode "$2" "$3" ;;
+			zsetmode)      zte_setmode "$2" "$3"; exit $? ;;
 		esac ;;
 	mtkbands)    mtk_bands_json "$2" ;;
 	mtksetbands) mtk_setbands "$2" "$3" ;;

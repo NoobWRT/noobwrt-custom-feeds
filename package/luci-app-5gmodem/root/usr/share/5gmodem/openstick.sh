@@ -7,9 +7,11 @@ openstick_api_available || exit 1
 
 path=$1
 action=$2
-case "$path" in ''|*[!0-9.-]*) exit 1 ;; esac
+printf '%s\n' "$path" | grep -Eq '^[0-9]+-[0-9]+(\.[0-9]+)*$' || exit 1
+enroll=
+case "${action}" in client|join|forget) enroll=enroll ;; esac
 node="/sys/bus/usb/devices/$path"
-net=$(openstick_netdev "$node") || exit 1
+net=$(openstick_netdev "$node" "$enroll") || exit 1
 sec=$(secname "$path")
 iface=$(uci -q get "5gmodem.$sec.network")
 status=""
@@ -26,12 +28,6 @@ case "$gateway" in ''|*[!0-9.]*|0.0.0.0) exit 1 ;; esac
 ipaddr=$(jsonfilter -s "$status" -e '@["ipv4-address"][0].address')
 [ -n "$ipaddr" ] || exit 1
 
-login=$(uci -q get "5gmodem.$sec.web_user")
-password=$(uci -q get "5gmodem.$sec.web_pass")
-[ -n "$password" ] || exit 1
-login=${login:-root}
-devnum=$(cat "$node/devnum") || exit 1
-fingerprint=$(printf '%s\n' "$devnum" "$net" "$gateway" "$login" "$password" | sha256sum | cut -d' ' -f1)
 base="/tmp/5gmodem/openstick_$(snap_key "$path")"
 umask 077
 mkdir -p "$base" || exit 1
@@ -40,20 +36,29 @@ if ! flock -n 8; then
 	sleep 1
 	flock -n 8 || exit 1
 fi
+work=$(mktemp -d "$base/request.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+trap 'exit 143' HUP INT TERM
+
+devnum=$(cat "$node/devnum") || exit 1
+. "$RES/usb-client.sh"
+fingerprint=$(printf '%s\n' "$devnum" "$net" "$gateway" "$login" "$password" | sha256sum | cut -d' ' -f1)
 identity=$(cat "$base/peer" 2>/dev/null)
 if [ "$identity" != "$fingerprint" ]; then
 	rm -f "$base/cookies" "$base/csrf" "$base/failed" "$base/status" "$base/stamp" "$base/in.json" "$base/out.json"
 	printf '%s\n' "$fingerprint" > "$base/peer" || exit 1
 fi
-work=$(mktemp -d "$base/request.XXXXXX") || exit 1
-trap 'rm -rf "$work"' EXIT
-trap 'exit 143' HUP INT TERM
-
 api() {
 	local method="$1" endpoint="$2" payload="${3:-}" limit="${4:-8}"
-	set -- --noproxy '*' --interface "$net" --connect-timeout 2 --max-time "$limit" --max-filesize 524288 		-sS -o "$work/body" -w '%{http_code}' -b "$base/cookies" -c "$work/cookies" 		-H 'Accept: application/json' "http://$gateway/api/$endpoint"
+	set -- -q --noproxy '*' --interface "$net" --connect-timeout 2 --max-time "$limit" --max-filesize 524288 		-sS -o "$work/body" -w '%{http_code}' -b "$base/cookies" -c "$work/cookies" 		-H 'Accept: application/json' "$origin/api/$endpoint"
+	if [ -n "$paired" ]; then
+		set -- "$@" --cacert "$work/leaf"
+		if [ "$method" = POST ] && [ "$endpoint" != login ]; then
+			payload=$(printf '%s' "$payload" | ucode "$helper" csrf "$base/csrf") || return 1
+		fi
+	fi
 	if [ "$method" = POST ]; then
-		set -- "$@" -H 'Content-Type: application/json' -H "Origin: http://$gateway" -H "Referer: http://$gateway/"
+		set -- "$@" -H 'Content-Type: application/json' -H "Origin: $origin" -H "Referer: $origin/"
 		[ "$endpoint" = login ] || set -- "$@" -H "@$base/csrf"
 		http=$(printf '%s' "$payload" | curl "$@" --data-binary @- 2>/dev/null) || return 1
 	else
@@ -68,10 +73,16 @@ sign_in() {
 	now=$(uptime_s)
 	failed=$(cat "$base/failed" 2>/dev/null)
 	case "$failed" in ''|*[!0-9]*) ;; *) [ "$((now - failed))" -ge 30 ] || return 1 ;; esac
-	json_init
-	json_add_string login "$login"
-	json_add_string password "$password"
-	if api POST login "$(json_dump)"; then
+	local payload
+	if [ -n "$paired" ]; then
+		payload=$(cat "$work/login") || return 1
+	else
+		json_init
+		json_add_string login "$login"
+		json_add_string password "$password"
+		payload=$(json_dump)
+	fi
+	if api POST login "$payload"; then
 		token=$(jsonfilter -i "$work/body" -e '@.csrf')
 		case "$token" in ''|*[!A-Za-z0-9._~+/=-]*) return 1 ;; esac
 		printf 'X-CSRF-Token: %s\n' "$token" > "$base/csrf"
@@ -126,6 +137,20 @@ set_bands() {
 }
 
 case "$action" in
+	at)
+		[ -n "$paired" ] && modem_status || exit 1
+		[ "$(jsonfilter -i "$base/status" -e '@.modem.at_supported')" = true ] || exit 1
+		json_init
+		json_add_string command "$3"
+		request POST at "$(json_dump)" 30 || exit 1
+		jsonfilter -i "$work/body" -e '@.reply' ;;
+	native)
+		[ -n "$paired" ] && modem_status || exit 1
+		ucode "$helper" native "$3" < "$base/status" || exit $?
+		shift 2
+		payload=$(ucode "$helper" encode "$@" </dev/null) || exit 1
+		request POST native-bands "$payload" 35 || exit 1
+		ucode "$helper" value < "$work/body" || exit 1 ;;
 	snapshot|bands)
 		ipaddr6=""
 		if [ "$action" = snapshot ]; then
@@ -133,7 +158,7 @@ case "$action" in
 			[ -n "$ipaddr6" ] || ipaddr6=$(jsonfilter -s "$status" -e '@["ipv6-address"][0].address' 2>/dev/null)
 			[ -n "$ipaddr6" ] || ipaddr6=$(ubus call "network.interface.${iface}6" status 2>/dev/null | jsonfilter -e '@["ipv6-address"][0].address' 2>/dev/null)
 		fi
-		modem_status && ucode "$RES/openstick-api.uc" "$action" "" "$path" "$iface" "$net" "$gateway" "$ipaddr" "$ipaddr6" < "$base/status" ;;
+		modem_status && ucode "$RES/openstick-api.uc" "$action" "" "$path" "$iface" "$net" "$gateway" "$ipaddr" "$ipaddr6" "${paired:+$vp}" < "$base/status" ;;
 	setbands)
 		set_bands "$3" "$4" || exit 1
 		echo ok ;;

@@ -370,7 +370,9 @@ var CELL_ROWS = [
 		if (j.backend === 'android') { return ''; }
 		return mutil.decHexPair(j.tac_d, j.tac_h) || mutil.decHexPair(j.tac_dec, j.tac_hex); } },
 	{ id: 'pathloss', text: function(j) { return mutil.cellVal(j.pathloss); } },
-	{ id: 'txpower',  text: function(j) { return mutil.cellVal(j.txpower); } },
+	{ id: 'txpower',  text: function(j) {
+		return mutil.cellVal(j.txpower) || (j.tx_idle === '1' ? _('registered, idle') :
+			j.gps_radio_limit === '1' ? _('Unavailable while GPS is on') : ''); } },
 	{ id: 'cqi',      text: function(j) { return mutil.cellVal(j.cqi); } },
 	{ id: 'ri',       text: function(j) { return mutil.cellVal(j.ri); } },
 	{ id: 'uecat',    text: function(j) { return mutil.cellVal(j.uecat); } },
@@ -1489,6 +1491,16 @@ function simProblem(reg) {
 	}
 }
 
+function dataSessionUp(json) {
+	if (!/^(1|5)$/.test(String(json.registration))) { return false; }
+	if (json.data_connected != null) { return json.data_connected === true; }
+	// Older web backends supply a session state without a duration.
+	var ip = [json.ipaddr, json.ipaddr6].some(function(addr) {
+		return !!addr && !/^(?:-|0\.0\.0\.0|::)$/.test(addr);
+	});
+	return ip && /^(?:ppp_connected|connected|online|901)$/i.test(String(json.conn_status || '').trim());
+}
+
 function connStageText(json) {
 	var reg = String(json.registration || '').trim();
 	if (simProblem(reg)) { return simProblem(reg); }
@@ -1504,7 +1516,7 @@ function connStageText(json) {
 	if (reg != '1' && reg != '5') {
 		return (hasSig ? _('Searching for network…') : _('Initialising modem…')) + tail;
 	}
-	if (/no ip|retry|connected|cgpaddr|address|адрес/.test(cs)) { return _('Obtaining IP…') + tail; }
+	if (/no ip|retry|(?:^|[^a-z])connected\b|cgpaddr|address|адрес/.test(cs)) { return _('Obtaining IP…') + tail; }
 	return _('Establishing connection…') + tail;
 }
 
@@ -1551,7 +1563,7 @@ function updateSimIcon(name, plmn) {
 	if (si.getAttribute('src') != want) { si.setAttribute('src', want); }
 }
 
-function fillAntPorts(raw, rxdiv, isFg360, antennaMode) {
+function fillAntPorts(raw, rxdiv, isFg360, antennaMode, gpsLimited) {
 	var block = document.getElementById('antports-block');
 	var tbl = document.getElementById('antports-table');
 	if (!block || !tbl) { return; }
@@ -1571,7 +1583,7 @@ function fillAntPorts(raw, rxdiv, isFg360, antennaMode) {
 			rxl.style.display = '';
 			rxl.style.color = red ? '#c00' : '';
 			rxl.textContent = txt;
-		} else if (isFg360 || rxl.getAttribute('data-hadata') !== '1') {
+		} else if (isFg360 || gpsLimited || rxl.getAttribute('data-hadata') !== '1') {
 			rxl.style.display = 'none';
 		}
 		if (txt) { rxl.setAttribute('data-hadata', '1'); }
@@ -1583,7 +1595,7 @@ function fillAntPorts(raw, rxdiv, isFg360, antennaMode) {
 	var hasRsrq = !isFg360 || rows.some(function(l) { return !!l.split(':')[2]; });
 	var hasRssi = rows.some(function(l) { return (/^[^:]*:[^:]*:[^:]*:-?\d/).test(l); });
 	if (!rows.length) {
-		if (isFg360 || block.getAttribute('data-hadata') !== '1') { block.style.display = 'none'; }
+		if (isFg360 || gpsLimited || block.getAttribute('data-hadata') !== '1') { block.style.display = 'none'; }
 		return;
 	}
 	block.style.display = '';
@@ -2105,7 +2117,8 @@ function applyMetrics(json) {
 					}
 
 					bandsui.pollTick(firstDevice);
-				fillAntPorts(json.antports, json.rxdiv, json.backend === 'fg360', json.antenna_mode);
+				fillAntPorts(json.antports, json.rxdiv, json.backend === 'fg360', json.antenna_mode,
+					json.gps_radio_limit === '1');
 
 					var t;
 					var wicon = mutil.icon('icons/5gmodem/cloading.svg');
@@ -2123,9 +2136,13 @@ function applyMetrics(json) {
 						if (_ctExp === null || Math.abs(_ctCand - _ctExp) > 3) {
 							_connBase = { sec: _ctCand, at: Date.now() };
 						}
-						if (json.data_connected === true && json.conn_time_sec == null) {
+						if (dataSessionUp(json) && (json.conn_time_sec == null || json.conn_time === '-' || json.conn_time === '')) {
 							_connBase = null;
-							networkcard.paintConnection(E, view, '-', mutil.localizeBytes(json.rx), mutil.localizeBytes(json.tx));
+							if ((!json.rx || json.rx === '-') && (!json.tx || json.tx === '-')) {
+								view.textContent = _('Online');
+							} else {
+								networkcard.paintConnection(E, view, '-', mutil.localizeBytes(json.rx), mutil.localizeBytes(json.tx));
+							}
 						}
 						else if (json.conn_time == '' || json.conn_time == '-' ||
 							(json.conn_time == null && json.conn_time_sec == null && !json.rx && !json.tx)) {
@@ -2520,7 +2537,7 @@ function applyMetrics(json) {
 							if (row.style.display === 'none') { return; }
 						} else {
 							if (key !== 'csq' && value == null) { return; }
-							var hide = key === 'csq' ? json.signal == 0 || json.signal == '-' : value === '-';
+							var hide = key === 'csq' ? value == null || value === '' || value === '-' : value === '-';
 							view.style.visibility = hide ? 'hidden' : 'visible';
 							if (hide) { return; }
 						}
@@ -2738,7 +2755,7 @@ simDialog: baseclass.extend({
 	
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40206, [ bandsui, extip, modemtabs, mutil, netpri, healthform, netarrange, mobileview ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40208, [ bandsui, extip, modemtabs, mutil, netpri, healthform, netarrange, mobileview ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {

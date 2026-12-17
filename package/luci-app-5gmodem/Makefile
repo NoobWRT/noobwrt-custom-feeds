@@ -23,7 +23,7 @@ LUCI_DEPENDS:=+sms-tool +comgt +kmod-usb-serial +kmod-usb-serial-option \
 	+coreutils-stty \
 	+mbim-utils
 LUCI_PKGARCH:=all
-PKG_VERSION:=4.2.8
+PKG_VERSION:=4.2.11
 PKG_RELEASE:=1
 PKG_PROVIDES:=luci-5gmodem-ui
 # The universal packages contain already stripped static connector binaries.
@@ -116,7 +116,12 @@ endef
 
 define Package/luci-app-5gmodem/prerm
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || rm -f /usr/lib/lua/luci/i18n/5gmodem.ru.lmo
+if [ -z "$${IPKG_INSTROOT}" ]; then
+	rm -f /usr/lib/lua/luci/i18n/5gmodem.ru.lmo
+	if [ "$${PKG_UPGRADE}" != 1 ] && [ "$$2" != upgrade ] && [ "$$1" != upgrade ] && [ -x /usr/share/5gmodem/smscron.sh ]; then
+		/usr/share/5gmodem/smscron.sh cleanup || echo "5gmodem SMS schedule cleanup failed" >&2
+	fi
+fi
 exit 0
 endef
 

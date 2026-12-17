@@ -162,6 +162,8 @@ function updErrText(e, fb, pk) {
 		return _('The package manager could not install the update.');
 	case 'version_mismatch':
 		return _('The package was installed, but the version did not change. The release file looks broken.');
+	case 'github_api_denied':
+		return _('GitHub blocked the API request (403 or 429). The package feed is unavailable. Try again later.');
 	case 'Could not reach GitHub':
 		return _('Could not reach GitHub');
 	}
@@ -1088,7 +1090,7 @@ if (L.env && L.env.standalone && typeof L.env.renderWebSettings === 'function') 
 return view.extend({
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40211, [ extip, healthform, modemtabs, mutil, usbpairs ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40213, [ extip, healthform, modemtabs, mutil, usbpairs ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {

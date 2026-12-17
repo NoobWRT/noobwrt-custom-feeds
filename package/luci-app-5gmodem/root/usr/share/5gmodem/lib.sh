@@ -95,6 +95,20 @@ serial_of() {
 	printf '%s' "$_so_s"
 }
 
+# Compare the current enumeration with the one that produced the radio
+# snapshot. On PCI the device directory changes on removal/re-enumeration.
+modem_generation() {
+	local gen
+	case "$1" in
+		????:??:??.?)
+			gen=$(ls -idL "/sys/bus/pci/devices/$1" 2>/dev/null | awk '{print $1}') ;;
+		''|*[!0-9.-]*) return 1 ;;
+		*) read -r gen 2>/dev/null < "/sys/bus/usb/devices/$1/devnum" || return 1 ;;
+	esac
+	case "$gen" in ''|*[!0-9]*) return 1 ;; esac
+	echo "$gen"
+}
+
 usb_path_present() {
 	[ -n "$1" ] || return 1
 	[ -e "/sys/bus/usb/devices/$1" ] || [ -e "/sys/bus/pci/devices/${1##*/}" ] || soc_modem_node "$1" >/dev/null
@@ -848,6 +862,10 @@ iface_owned_by() {
 		return $?
 	fi
 	[ "$_ow_i" = "$3" ] && return 0
+	# A reused USB slot can expose the same factory MAC on a different unit.
+	if [ -n "$3" ] && [ "$(uci -q get "network.$1.proto")" = modemmanager ]; then
+		return 1
+	fi
 	_ow_m=$(uci -q get "network.$1.modem_mac")
 	case "$_ow_m" in
 		''|00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) return 1 ;;
@@ -1279,6 +1297,18 @@ drop_dial_port() {
 
 # Match only a complete sysfs node. A remoteproc child adds ":<driver>",
 # whereas colons are part of a PCI address.
+mmk_val() {
+	printf '%s\n' "$1" | sed -n "s/^$2 *: *//p" | head -1
+}
+
+mmk_imei() {
+	_mki_v=$(mmk_val "$1" 'modem\.3gpp\.imei' | tr -cd '0-9')
+	case "${#_mki_v}" in 14|15|16) echo "$_mki_v"; return 0 ;; esac
+	_mki_v=$(mmk_val "$1" 'modem\.generic\.equipment-identifier' | tr -cd '0-9')
+	case "${#_mki_v}" in 14|15|16) echo "$_mki_v"; return 0 ;; esac
+	return 1
+}
+
 mm_path_matches() {
 	local leaf="${1##*/}"
 	[ -n "$2" ] || return 1
@@ -2103,6 +2133,9 @@ net_fetch() {
 	# $5=check shares the time limit across routes for synchronous LuCI requests.
 	# $5=download bounds idle package transfers without shortening active ones.
 	_nf_t="$1"; _nf_u="$2"; _nf_o="$3"; _nf_h="$4"
+	# Optional diagnostics for metadata requests only. Never mix errors into the response.
+	local _nf_err="${6:-/dev/null}" _nf_stdout=-qO-
+	[ -z "$6" ] || _nf_stdout=-O-
 	local _nf_deadline="" _nf_watch="" _nf_download_opts="" _nf_now _nf_limit _nf_wait _nf_m
 	_nf_limit="$_nf_t"; _nf_wait=$((_nf_t + 20))
 	if [ "$5" = check ]; then
@@ -2127,7 +2160,7 @@ net_fetch() {
 			curl -fsSL --connect-timeout 8 $_nf_download_opts -m "$_nf_m" --interface "$_nf_d" ${_nf_h:+-H} ${_nf_h:+"$_nf_h"} -o "$_nf_o" "$_nf_u" 2>/dev/null && [ -s "$_nf_o" ] && return 0
 			rm -f "$_nf_o" 2>/dev/null
 		else
-			if _nf_b=$(curl -fsSL --connect-timeout 8 -m "$_nf_m" --interface "$_nf_d" ${_nf_h:+-H} ${_nf_h:+"$_nf_h"} "$_nf_u" 2>/dev/null) && [ -n "$_nf_b" ]; then
+			if _nf_b=$(curl -fsSL --connect-timeout 8 -m "$_nf_m" --interface "$_nf_d" ${_nf_h:+-H} ${_nf_h:+"$_nf_h"} "$_nf_u" 2>>"$_nf_err") && [ -n "$_nf_b" ]; then
 				printf '%s' "$_nf_b"; return 0
 			fi
 		fi
@@ -2142,7 +2175,7 @@ net_fetch() {
 		fi
 		rm -f "$_nf_o" 2>/dev/null
 	else
-		if _nf_b=$(_nf_wget "$_nf_wait" -qO- ${_nf_h:+"--header=$_nf_h"} --timeout="$_nf_limit" "$_nf_u" 2>/dev/null) && [ -n "$_nf_b" ]; then
+		if _nf_b=$(_nf_wget "$_nf_wait" "$_nf_stdout" ${_nf_h:+"--header=$_nf_h"} --timeout="$_nf_limit" "$_nf_u" 2>>"$_nf_err") && [ -n "$_nf_b" ]; then
 			printf '%s' "$_nf_b"; return 0
 		fi
 	fi
@@ -2162,7 +2195,7 @@ net_fetch() {
 			rm -f "$_nf_o" 2>/dev/null; return 1
 		fi
 		if _nf_b=$(export http_proxy="http://127.0.0.1:$_nf_p" https_proxy="http://127.0.0.1:$_nf_p"
-			  _nf_wget "$_nf_wait" -qO- ${_nf_h:+"--header=$_nf_h"} --timeout="$_nf_m" "$_nf_u" 2>/dev/null) && [ -n "$_nf_b" ]; then
+			  _nf_wget "$_nf_wait" "$_nf_stdout" ${_nf_h:+"--header=$_nf_h"} --timeout="$_nf_m" "$_nf_u" 2>>"$_nf_err") && [ -n "$_nf_b" ]; then
 			printf '%s' "$_nf_b"; return 0
 		fi
 		return 1
@@ -2179,7 +2212,7 @@ net_fetch() {
 				curl -fsSL --connect-timeout 8 $_nf_download_opts -m "$_nf_m" $_nf_a ${_nf_h:+-H} ${_nf_h:+"$_nf_h"} -o "$_nf_o" "$_nf_u" 2>/dev/null && [ -s "$_nf_o" ] && exit 0
 				rm -f "$_nf_o" 2>/dev/null
 			else
-				if _nf_b=$(curl -fsSL -m "$_nf_m" $_nf_a ${_nf_h:+-H} ${_nf_h:+"$_nf_h"} "$_nf_u" 2>/dev/null) && [ -n "$_nf_b" ]; then
+				if _nf_b=$(curl -fsSL -m "$_nf_m" $_nf_a ${_nf_h:+-H} ${_nf_h:+"$_nf_h"} "$_nf_u" 2>>"$_nf_err") && [ -n "$_nf_b" ]; then
 					printf '%s' "$_nf_b"; exit 0
 				fi
 			fi
@@ -2263,6 +2296,33 @@ route_add_default() {
 	return 1
 }
 
+# netifd can put the default on a dynamic DHCP child of a modem.
+# Keep the route ownership check on the child, but apply the parent's
+# UCI policy. A separately configured network ending in _4/_6 is its own.
+uplink_policy_net() {
+	case "$1" in
+		*_4|*_6)
+			if ! ucinet_has "$1" && ucinet_has "${1%_*}"; then
+				printf '%s' "${1%_*}"
+				return
+			fi ;;
+	esac
+	printf '%s' "$1"
+}
+
+# Both the watchdog and the priority editor need one entry per policy.
+uplink_nets() {
+	local zone members="" nets="" n
+	zone=$(uci show firewall 2>/dev/null | sed -n "s/^firewall\\.\\([^.]*\\)\\.name='wan'\$/\\1/p" | head -1)
+	[ -z "$zone" ] || members=$(uci -q get "firewall.$zone.network")
+	for n in $members $(extra_uplink_nets "$members"); do
+		case "$n" in *_4|*_6) n=$(uplink_policy_net "$n") ;; esac
+		case " $nets " in *" $n "*) continue ;; esac
+		nets="${nets:+$nets }$n"
+	done
+	printf '%s\n' "$nets"
+}
+
 extra_uplink_nets() {
 	_eu_wan=" $1 "
 	_eu_dump=$(ubus call network.interface dump 2>/dev/null)
@@ -2284,6 +2344,7 @@ extra_uplink_nets() {
 					"@.interface[@.interface=\"$_eu_if\"].route[@.mask=0].target" 2>/dev/null \
 					| grep -qx '0\.0\.0\.0' || continue
 			fi
+			case "$_eu_if" in *_4|*_6) _eu_if=$(uplink_policy_net "$_eu_if") ;; esac
 			case "$_eu_wan" in *" $_eu_if "*) _eu_owner=""; break ;; esac
 			case "$(ucinet_get "$_eu_if" defaultroute)" in 0|off|false|no) continue ;; esac
 			[ -n "$_eu_owner" ] || _eu_owner="$_eu_if"

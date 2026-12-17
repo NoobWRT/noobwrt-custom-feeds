@@ -142,18 +142,6 @@ at_for_path() {
 	return 1
 }
 
-mmk_val() {
-	printf '%s\n' "$1" | sed -n "s/^$2 *: *//p" | head -1
-}
-
-mmk_imei() {
-	_mki_v=$(mmk_val "$1" 'modem\.3gpp\.imei' | tr -cd '0-9')
-	case "${#_mki_v}" in 14|15|16) echo "$_mki_v"; return 0 ;; esac
-	_mki_v=$(mmk_val "$1" 'modem\.generic\.equipment-identifier' | tr -cd '0-9')
-	case "${#_mki_v}" in 14|15|16) echo "$_mki_v"; return 0 ;; esac
-	return 1
-}
-
 resolve_at_gate() {
 	_RG_QUIET=0; _RG_NEVER=0; _RG_PORT=""; _RG_MM=""; _RG_MMK=""
 	_rg_frag=""
@@ -243,7 +231,53 @@ _autoapn_ip4() {
 	return 1
 }
 
+# A USB path is shared by successive devices. Use the live MM identity, never
+# the last IMEI stored for that port. Leave new devices to normal autosetup.
+mm_hotplug() {
+	local path="$1" pid="$2" event="$3" node num elapsed=0 idx snapshot imei="" iface dev state flag
+	case "$path" in ''|*[!0-9.-]*|.*) return ;; esac
+	case "$pid" in 90d5|90d6) ;; *) return ;; esac
+	node="/sys/bus/usb/devices/$path"
+	read -r num < "$node/devnum" || return
+	[ -z "$event" ] || [ "$event" -eq "$num" ] || return
+	sleep 5
+	while [ "$elapsed" -lt 180 ]; do
+		[ "$(cat "$node/devnum")" = "$num" ] || return
+		[ "$(cat "$node/idVendor")" = 05c6 ] && [ "$(cat "$node/idProduct")" = "$pid" ] || return
+		idx=$(mm_index_for_path "$path")
+		if [ -n "$idx" ]; then
+			snapshot=$(mmcli -m "$idx" -K 2>/dev/null)
+			if mm_path_matches "$(mmk_val "$snapshot" 'modem\.generic\.physdev')" "$path" ||
+			   mm_path_matches "$(mmk_val "$snapshot" 'modem\.generic\.device')" "$path"; then
+				imei=$(mmk_imei "$snapshot")
+				[ -z "$imei" ] || break
+			fi
+		fi
+		sleep 2
+		elapsed=$((elapsed + 2))
+	done
+	[ -n "$imei" ] || return
+	iface=$(iface_for_imei "$imei")
+	[ -n "$iface" ] || return
+	[ "$(uci -q get "network.$iface.proto")" = modemmanager ] || return
+	dev=$(uci -q get "network.$iface.device")
+	mm_path_matches "$dev" "$path" || return
+	case "$(uci -q get "network.$iface.auto")" in ''|1|true|yes|on) ;; *) return ;; esac
+	for flag in disabled modem_swapped modem_stale modem_parked; do
+		case "$(uci -q get "network.$iface.$flag")" in 1|true|yes|on) return ;; esac
+	done
+	state=$(ubus call "network.interface.$iface" status 2>/dev/null) || return
+	[ "$(printf '%s' "$state" | jsonfilter -e '@.proto' -e '@.up' -e '@.pending' -e '@.autostart')" = "$(printf 'modemmanager\nfalse\nfalse\ntrue')" ] || return
+	[ "$(cat "$node/devnum")" = "$num" ] || return
+	[ "$(uci -q get "network.$iface.modem_imei")" = "$imei" ] || return
+	# ifup reloads the network, including unrelated profiles.
+	ubus call "network.interface.$iface" up
+}
+
 case "$1" in
+mmhotplug)
+	mm_hotplug "$2" "$3" "$4"
+	;;
 active)
 	active_path
 	;;
@@ -757,6 +791,14 @@ autosetup)
 	note_foreign_uci firewall "modemswitch autosetup"
 	[ "$(uci -q get "$CFG.@5gmodem[0].auto_setup")" = "0" ] && exit 0
 
+	MM_RESTORE_IMEI="$3"
+	if [ -n "$MM_RESTORE_IMEI" ]; then
+		case "$2" in ''|*[!0-9.-]*) exit 1 ;; esac
+		[ "$(live_mm_imei "$2")" = "$MM_RESTORE_IMEI" ] || exit 1
+		_restore_if=$(uci -q get "$CFG.m_park_$MM_RESTORE_IMEI.network")
+		[ -n "$_restore_if" ] && ! iface_user_off "$_restore_if" || exit 1
+		[ "$(uci -q get "network.$_restore_if.modem_imei")" = "$MM_RESTORE_IMEI" ] || exit 1
+	fi
 	TARGETS="$2"
 	if [ -z "$TARGETS" ]; then
 		for _p in $("$RES/listmodems.sh" 2>/dev/null | jsonfilter -e '@[*].path' 2>/dev/null); do
@@ -921,6 +963,10 @@ resolve)
 					| grep -oE '^[0-9]{14,16}$' | head -1)
 			else
 				_rs_imei=$(mmk_imei "$_RG_MMK")
+			fi
+			# Leave ownership changes to ensure_section, which parks the old profile first.
+			if [ -n "$_rs_imei" ] && [ -n "$(uci -q get "$CFG.m_park_$_rs_imei.network")" ]; then
+				_rs_imei=""
 			fi
 			_rs_prev=$(uci -q get "$CFG.$SEC.imei" | tr -cd '0-9')
 			if [ "$_RG_QUIET" = 1 ] && [ -n "$_rs_imei" ] && [ -z "$_rs_prev" ]; then

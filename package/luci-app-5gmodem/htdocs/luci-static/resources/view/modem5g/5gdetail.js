@@ -2027,6 +2027,10 @@ function applyMetrics(json) {
 						return;
 					}
 					foreignTicks = 0;
+					if (L.env.desktop && json.ip_revision != null && extip.observeLinks) {
+						if (json.error === 'no_modem') { updateIpRows({}); }
+						extip.observeLinks(json.ip_revision);
+					}
 					// Web may have requested the band list before the first USB snapshot.
 					var firstDevice = L.env.desktop && _afpDone && (!_lastJson || _lastJson.error === 'no_modem');
 					json = networkcard.withSimStatus(json);
@@ -2756,7 +2760,7 @@ simDialog: baseclass.extend({
 	
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40219, [ bandsui, extip, modemtabs, mutil, netpri, healthform, netarrange, mobileview ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40220, [ bandsui, extip, modemtabs, mutil, netpri, healthform, netarrange, mobileview ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {

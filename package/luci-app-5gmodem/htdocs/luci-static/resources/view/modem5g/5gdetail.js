@@ -2171,7 +2171,7 @@ function applyMetrics(json) {
 						var _home = String(json.home_operator || '');
 						var _roam = (json.roaming == '1') || json.registration == '5' || json.registration == '7';
 						var _iconName = _visited;
-						var _iconPlmn = String(json.operator_mcc || '') + String(json.operator_mnc || '');
+						var _iconPlmn = json.sim_operator_code || String(json.operator_mcc || '') + String(json.operator_mnc || '');
 						var _simProb = json.registration === 'SIM not inserted'
 							? _('SIM not detected: reinsert the card') : simProblem(json.registration);
 						if (_visited.length <= 1) {
@@ -2760,7 +2760,7 @@ simDialog: baseclass.extend({
 	
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40221, [ bandsui, extip, modemtabs, mutil, netpri, healthform, netarrange, mobileview ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40223, [ bandsui, extip, modemtabs, mutil, netpri, healthform, netarrange, mobileview ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {

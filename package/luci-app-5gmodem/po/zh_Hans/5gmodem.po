@@ -7955,3 +7955,33 @@ msgstr "如果没有可用的无限制连接，将继续使用受限连接。"
 
 msgid "Limited internet access. An allowlist may be active."
 msgstr "互联网访问受限，可能已启用白名单。"
+
+msgid "Delete all SMS"
+msgstr "删除所有短信"
+
+msgid "Delete all incoming SMS in the selected storage (%d messages)? This cannot be undone."
+msgstr "确定要删除所选存储位置中的所有已接收短信（共 %d 条）吗？此操作无法撤销。"
+
+msgid "Stop"
+msgstr "停止"
+
+msgid "Stopping…"
+msgstr "正在停止…"
+
+msgid "The SMS list changed or could not be verified. Deletion stopped."
+msgstr "短信列表已更改或无法验证。已停止删除。"
+
+msgid "Favorites"
+msgstr "收藏夹"
+
+msgid "Could not save favorites."
+msgstr "无法保存收藏。"
+
+msgid "Could not load favorites."
+msgstr "无法加载收藏。"
+
+msgid "Import from this browser"
+msgstr "从此浏览器导入"
+
+msgid "Favorites are shared on this device. Do not save passwords or PINs."
+msgstr "此设备上的用户共享收藏。请勿保存密码或 PIN 码。"

@@ -7955,3 +7955,33 @@ msgstr "Tiếp tục sử dụng kết nối bị hạn chế nếu không có k
 
 msgid "Limited internet access. An allowlist may be active."
 msgstr "Truy cập Internet bị hạn chế. Có thể danh sách cho phép đang được áp dụng."
+
+msgid "Delete all SMS"
+msgstr "Xóa tất cả SMS"
+
+msgid "Delete all incoming SMS in the selected storage (%d messages)? This cannot be undone."
+msgstr "Xóa tất cả SMS đến trong bộ nhớ đã chọn (%d tin nhắn)? Không thể hoàn tác thao tác này."
+
+msgid "Stop"
+msgstr "Dừng"
+
+msgid "Stopping…"
+msgstr "Đang dừng…"
+
+msgid "The SMS list changed or could not be verified. Deletion stopped."
+msgstr "Danh sách SMS đã thay đổi hoặc không thể xác minh. Đã dừng xóa."
+
+msgid "Favorites"
+msgstr "Yêu thích"
+
+msgid "Could not save favorites."
+msgstr "Không thể lưu mục yêu thích."
+
+msgid "Could not load favorites."
+msgstr "Không thể tải mục yêu thích."
+
+msgid "Import from this browser"
+msgstr "Nhập từ trình duyệt này"
+
+msgid "Favorites are shared on this device. Do not save passwords or PINs."
+msgstr "Mục yêu thích được chia sẻ trên thiết bị này. Không lưu mật khẩu hoặc mã PIN."

@@ -571,8 +571,13 @@ _nc_drop() {
 # read for _LIVE_TTL seconds; pages always read live and refresh the shared copy. Every delete drops
 # it, so a cached index never points at a slot that was freed and refilled.
 _LIVE_TTL=20
-_live_file() { echo "/tmp/5gmodem/smslive_$(printf '%s' "$PORT" | tr -c 'A-Za-z0-9' '_')_$(printf '%s' "${STORE:-cur}" | tr -c 'A-Za-z0-9' '_')"; }
-_live_drop() { rm -f "/tmp/5gmodem/smslive_$(printf '%s' "$PORT" | tr -c 'A-Za-z0-9' '_')_"* 2>/dev/null; return 0; }
+_live_file() { echo "/tmp/5gmodem/smslive_$(printf '%s' "$PORT" | tr -c 'A-Za-z0-9' '_')_$(printf '%s' "${STORE:-cur}:${_LIVE_CARD}" | tr -c 'A-Za-z0-9' '_')"; }
+_live_drop() {
+	local id=${_TGT_SEC#m_}
+	rm -f "/tmp/5gmodem/smslive_$(printf '%s' "$PORT" | tr -c 'A-Za-z0-9' '_')_"* \
+		"/tmp/5gmodem/recvj_sms_arch${id:+.$id}.db" "/tmp/5gmodem/unseenj_sms_arch${id:+.$id}.db" 2>/dev/null
+	return 0
+}
 _live_bg() {
 	case "$BOX" in
 		archive-run|unseen) return 0 ;;
@@ -598,8 +603,9 @@ _live_json() {
 	_lj_j=$(_tz_tag "$(_sms_run 45 $(_smstool) -d "$PORT" -f '%Y-%m-%d %H:%M' -j $_STORE_ARG recv 2>/dev/null | utf8_fix)")
 	case "$_lj_j" in
 		*'"msg"'*)
-			printf '%s' "$_lj_j" > "$_lj_f.$$" 2>/dev/null && mv -f "$_lj_f.$$" "$_lj_f" \
-				&& cut -d. -f1 /proc/uptime > "$_lj_f.t" 2>/dev/null ;;
+			( umask 077
+			  printf '%s' "$_lj_j" > "$_lj_f.$$" 2>/dev/null && mv -f "$_lj_f.$$" "$_lj_f" \
+				&& cut -d. -f1 /proc/uptime > "$_lj_f.t" 2>/dev/null ) ;;
 	esac
 	printf '%s' "$_lj_j"
 }
@@ -1034,6 +1040,9 @@ PARTS_EOF
 }
 
 BOX="${1:-recv}"
+_DJ_VERIFY=""
+[ "$BOX" = recv ] && [ "$4" = verify ] && _DJ_VERIFY=1
+_DJ_SNAPSHOT="$5"
 case "$BOX" in
 	delete|delete-start|delete-run) DEL="$2"; STORE="$3"; PORT="$4" ;;
 	send)   SND_TO="$2"; SND_TXT="$3"; PORT="$4" ;;
@@ -1041,6 +1050,7 @@ case "$BOX" in
 	unseen) UL="$2"; STORE="$3"; PORT="$4" ;;
 	*)      STORE="$2"; PORT="$3" ;;
 esac
+[ "$PORT" = - ] && PORT=""
 # archive-run comes from sessionwatch without arguments. The bot and SMS commands read the configured
 # storage (default SM), so the archive does too: same storage, one shared read (_live_json).
 [ "$BOX" = archive-run ] && [ -z "$STORE" ] && { STORE=$(uci -q get "$CFG.sms.storage"); [ -n "$STORE" ] || STORE=SM; }
@@ -1066,6 +1076,18 @@ fi
 
 _DJ_FILE="/tmp/5gmodem/smsdel_$(printf '%s' "$_TGT_PATH" | tr -c 'A-Za-z0-9' '_').json"
 _DJ_OK=""; _DJ_FAIL=""; _DJ_DONE=0; _DJ_TOTAL=0
+
+_dj_digest() {
+	printf '%s\n' "$_TGT_PATH" "$PORT" "$STORE" "$1" | sha256sum | cut -d ' ' -f1
+}
+
+_dj_snapshot() {
+	local _dj_json="$1"
+	case "$_dj_json" in
+		*'"msg"'*'}') printf '%s,"snapshot":"%s"}\n' "${_dj_json%\}}" "$(_dj_digest "$_dj_json")" ;;
+		*) echo '{"error":"read"}' ;;
+	esac
+}
 
 _dj_pid() {
 	sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$_DJ_FILE" 2>/dev/null | head -1
@@ -1111,16 +1133,25 @@ case "$BOX" in
 		exit 0 ;;
 	delete-start)
 		case "$DEL" in ''|*[!0-9,]*|,*|*,|*,,*) echo '{"state":"bad"}'; exit 2 ;; esac
+		mkdir -p /tmp/5gmodem || exit 1
+		# Serialize the check and launch even across simultaneous LuCI tabs.
+		if command -v flock >/dev/null 2>&1; then
+			exec 6>"$_DJ_FILE.start"
+			flock -n 6 || { echo '{"state":"busy"}'; exit 0; }
+		fi
 		if _dj_running; then echo '{"state":"busy"}'; exit 0; fi
 		_DJ_TOTAL=$(_dj_count "$DEL")
-		( SMS_MODEM="$_TGT_PATH" exec "$0" delete-run "$DEL" "$STORE" "$PORT" ) >/dev/null 2>&1 </dev/null &
-		_dj_write running "$!"
+		# The UI yields to the dialer between batches. Reject oversized jobs
+		# from a stale tab rather than holding the port for the whole inbox.
+		[ "$_DJ_TOTAL" -le 3 ] || { echo '{"state":"bad"}'; exit 2; }
+		( SMS_MODEM="$_TGT_PATH" exec "$0" delete-run "$DEL" "$STORE" "$PORT" "$_DJ_SNAPSHOT" ) >/dev/null 2>&1 </dev/null 6>&- &
 		printf '{"state":"running","pid":%s,"total":%s}\n' "$!" "$_DJ_TOTAL"
 		sleep 1
 		exit 0 ;;
 	delete-run)
 		case "$DEL" in ''|*[!0-9,]*) exit 2 ;; esac
 		_DJ_TOTAL=$(_dj_count "$DEL")
+		[ "$_DJ_TOTAL" -le 3 ] || exit 2
 		_dj_write running ;;
 esac
 
@@ -1133,6 +1164,7 @@ if _active_is_fg360_sms; then
 			_fg_store=$(printf '%s' "$_fg_result" | jsonfilter -e '@.store')
 			printf 'Storage type: %s, used: %s, total: %s, web: 1\n' "${_fg_store:-SM}" "$_fg_used" "$_fg_total" ;;
 		recv|unseen|dump)
+			[ -z "$_DJ_VERIFY" ] || rm -f "$_fg360_sms_cache"
 			_fg_result=$(_fg360_sms_list) || {
 				[ "$BOX" != unseen ] && echo '{"error":"FG360 SMS inbox is unavailable"}'
 				exit 1
@@ -1149,7 +1181,6 @@ if _active_is_fg360_sms; then
 			printf 'sms sent sucessfully\n' ;;
 		delete|delete-run)
 			case "$DEL" in
-				all) [ "$BOX" = delete ] || exit 2 ;;
 				''|*[!0-9,]*|,*|*,|*,,*) exit 2 ;;
 			esac
 			rm -f "$_fg360_sms_cache"
@@ -1199,16 +1230,8 @@ if [ -n "$_openstick_sms" ] || hl_sms_web "$_TGT_SEC" "$PORT"; then
 			echo "Storage type: ${_st:-ME}, used: $_u, total: $_m, web: 1$_ro"
 			;;
 		delete)
-			if [ "$DEL" = all ]; then
-				"$RES/hilink.sh" smsread in "$_TGT_PATH" 2>/dev/null \
-					| jsonfilter -e '@.msg[*].index' 2>/dev/null \
-					| while read -r _i; do
-						[ -n "$_i" ] && "$RES/hilink.sh" smsdel "$_i" "$_TGT_PATH" >/dev/null 2>&1
-					done
-				echo '{"success":true}'
-			else
-				"$RES/hilink.sh" smsdel "$DEL" "$_TGT_PATH"
-			fi ;;
+			case "$DEL" in ''|*[!0-9]*) exit 2 ;; esac
+			"$RES/hilink.sh" smsdel "$DEL" "$_TGT_PATH" ;;
 		delete-run)
 			_dr_one() {
 				_dr_o=$("$RES/hilink.sh" smsdel "$1" "$_TGT_PATH" 2>/dev/null)
@@ -1218,28 +1241,18 @@ if [ -n "$_openstick_sms" ] || hl_sms_web "$_TGT_SEC" "$PORT"; then
 				esac
 				_dj_write running
 			}
-			# ZTE goform takes a list (msg_id=1;2;3;): 20 per request instead of one hilink.sh run
-			# per message (about a second each, 99 messages took minutes). A refused batch is
-			# retried one by one, so a firmware without list support still works.
-			_dr_b=""
-			case "$(uci -q get "$CFG.$_TGT_SEC.vidpid")" in 19d2:*) _dr_b=20 ;; esac
-			if [ -n "$_dr_b" ]; then
-				printf '%s\n' "$DEL" | tr ',' '\n' | grep -E '^[0-9]+$' | awk -v n="$_dr_b" '
-					{ b = b (b == "" ? "" : ";") $0; if (++c == n) { print b; b = ""; c = 0 } }
-					END { if (b != "") print b }' > "$_DJ_FILE.batches"
-				while read -r _dr_l; do
-					_dr_o=$("$RES/hilink.sh" smsdel "$_dr_l" "$_TGT_PATH" 2>/dev/null)
-					case "$_dr_o" in
-						*'"success":true'*)
-							for _dr_i in $(printf '%s' "$_dr_l" | tr ';' ' '); do _dj_ok "$_dr_i"; done
-							_dj_write running ;;
-						*) for _dr_i in $(printf '%s' "$_dr_l" | tr ';' ' '); do _dr_one "$_dr_i"; done ;;
-					esac
-				done < "$_DJ_FILE.batches"
-				rm -f "$_DJ_FILE.batches"
-			else
-				for _dr_i in $(printf '%s' "$DEL" | tr ',' ' '); do _dr_one "$_dr_i"; done
+			_dr_json=$("$RES/hilink.sh" smsread in "$_TGT_PATH")
+			if [ -z "$_DJ_SNAPSHOT" ] || [ "$(_dj_digest "$_dr_json")" != "$_DJ_SNAPSHOT" ]; then
+				for _dr_i in $(printf '%s' "$DEL" | tr ',' ' '); do _dj_fail "$_dr_i" changed ""; done
+				_dj_write done
+				exit 0
 			fi
+			# Never retry an ambiguous bulk request by slot number. Firmware
+			# may have removed some messages even if the response was lost.
+			for _dr_i in $(printf '%s' "$DEL" | tr ',' ' '); do
+				[ -z "$_DJ_FAIL" ] || break
+				_dr_one "$_dr_i"
+			done
 			_dj_write done ;;
 		send)
 			_ss_out=$("$RES/hilink.sh" smssend "$SND_TO" "$SND_TXT" "$_TGT_PATH" 2>&1)
@@ -1255,7 +1268,10 @@ if [ -n "$_openstick_sms" ] || hl_sms_web "$_TGT_SEC" "$PORT"; then
 				fi
 				exit 1
 			fi ;;
-		*)    _kb_out "$("$RES/hilink.sh" smsread in "$_TGT_PATH")" ;;
+		*)
+			_dr_json=$("$RES/hilink.sh" smsread in "$_TGT_PATH")
+			if [ -n "$_DJ_VERIFY" ]; then _dj_snapshot "$_dr_json"
+			else _kb_out "$_dr_json"; fi ;;
 	esac
 	exit 0
 fi
@@ -1293,8 +1309,13 @@ _AT_INH="$_AT_LOCK_HELD"
 # A background reader with a fresh shared read needs neither the port nor the lock, nor the
 # AT+CPMS? that picking the storage costs: it only reads the copy (_live_json).
 _LIVE_HIT=""
-case "$BOX" in recv|unseen|archive-run) _live_bg && _live_fresh && _LIVE_HIT=1 ;; esac
-if [ "$BOX" = delete-run ]; then _AT_LOCKED=1
+case "$BOX" in
+	recv|unseen|archive-run)
+		# Do not carry a short-lived background read across a SIM swap.
+		_LIVE_CARD=$(sms_card_id "$_TGT_PATH" 2>/dev/null | sha256sum | cut -c1-16)
+		_live_bg && _live_fresh && _LIVE_HIT=1 ;;
+esac
+if [ "$BOX" = delete-run ] || [ -n "$_DJ_VERIFY" ]; then _AT_LOCKED=1
 elif [ -n "$_LIVE_HIT" ]; then _AT_LOCKED=0
 elif [ -n "$_MM_PORT" ]; then _AT_LOCKED=0
 elif at_long_busy "$PORT"; then _AT_LOCKED=1
@@ -1544,9 +1565,10 @@ _arch_merge() {
 	[ -n "$_amj" ] || return 0
 	_amst=$(_arch_dir); _amst="/tmp/5gmodem/archmerge_${_amst##*/}"
 	_amsig=$( { printf '%s' "$_amj"; cat "$_amd" 2>/dev/null; } | md5sum | cut -c1-32)
-	if [ "$(sed -n 1p "$_amst" 2>/dev/null)" = "$_amsig" ]; then
-		_LIVE_MAP=$(sed -n 2p "$_amst")
-		[ -n "$_LIVE_MAP" ] || _LIVE_MAP=" "
+	if [ -s "$_amst" ] && {
+		IFS= read -r _amold && [ "$_amold" = "$_amsig" ] && IFS= read -r _ammap
+	} < "$_amst"; then
+		_LIVE_MAP="${_ammap:- }"
 		return 0
 	fi
 	_amn=$(printf '%s' "$_amj" | jsonfilter -e '@.msg[*].index' 2>/dev/null | wc -l)
@@ -1587,9 +1609,11 @@ _arch_merge() {
 		_amnext=$((_amnext + 1))
 	done
 	_arch_trim "$_amd"
-	_arch_unlock
 	_amsig=$( { printf '%s' "$_amj"; cat "$_amd" 2>/dev/null; } | md5sum | cut -c1-32)
-	printf '%s\n%s\n' "$_amsig" "$_LIVE_MAP" > "$_amst" 2>/dev/null
+	if _amtmp=$(mktemp "$_amst.XXXXXX" 2>/dev/null); then
+		printf '%s\n%s\n' "$_amsig" "$_LIVE_MAP" > "$_amtmp" && mv -f "$_amtmp" "$_amst" || rm -f "$_amtmp"
+	fi
+	_arch_unlock
 }
 
 _arch_index() {
@@ -1625,10 +1649,15 @@ _arch_json_one() {
 	json_close_object
 }
 
+_dj_archive_digest() {
+	{ printf '%s\n' "$_TGT_PATH" "$PORT" "$STORE"; cat "$(_arch_file)" 2>/dev/null; } | sha256sum | cut -d ' ' -f1
+}
+
 _arch_json() {
 	. /usr/share/libubox/jshn.sh
 	_arch_ready
 	json_init
+	[ -z "$_DJ_ARCH" ] || json_add_string snapshot "$_DJ_ARCH"
 	json_add_array msg
 	_arch_each _arch_json_one
 	json_close_array
@@ -1647,6 +1676,75 @@ _arch_json() {
 	done
 	json_close_array
 	json_dump
+}
+
+# Cache only the derived view, after the normal live read and archive merge.
+# A delete verification always takes its own fresh snapshot above the dispatcher.
+_arch_view_key() {
+	local channel file sums part
+	sums=$(sha256sum "$_av_db" 2>/dev/null) || return 1
+	if [ "$BOX" = unseen ]; then
+		for channel in $(printf '%s' "${UL:-seen}" | tr ',' ' '); do
+			file=$(_list_file "$channel")
+			if [ -f "$file" ]; then
+				part=$(sha256sum "$file" 2>/dev/null) || return 1
+			else
+				part=missing
+			fi
+			sums="$sums $channel:$part"
+		done
+	fi
+	printf '%s\0' v1 "$BOX" "$_TGT_PATH" "$PORT" "$STORE" "$_LIVE_MAP" "$UL" "$_LIVE_CARD" "$sums" |
+		sha256sum | cut -d ' ' -f1
+}
+
+_arch_render() {
+	if [ "$BOX" = unseen ]; then
+		_kb_feed_arch
+		_kb_build
+		_kb_unseen_ul
+	else
+		_arch_json
+	fi
+}
+
+_arch_view() {
+	local _av_db file key saved tmp rc field=msg
+	case "$BOX" in
+		unseen)
+			field=sms
+			case "$UL" in *[!a-z,]*) _arch_render; return ;; esac
+			case ",$UL," in *,tg,*) _tg_migrate ;; esac ;;
+		recv) ;;
+		*) _arch_render; return ;;
+	esac
+	_arch_ready || { _arch_render; return; }
+	_av_db=$(_arch_file)
+	[ -s "$_av_db" ] && [ -z "$_BG_SKIP" ] || { _arch_render; return; }
+	file="/tmp/5gmodem/${BOX}j_${_av_db##*/}"
+	key=$(_arch_view_key)
+	[ "${#key}" = 64 ] || { _arch_render; return; }
+	# Read both the header and the body from one open file across renames.
+	if [ -s "$file" ]; then
+		{
+			if IFS= read -r saved && [ "$saved" = "$key" ]; then cat; return; fi
+		} < "$file"
+	fi
+
+	umask 077
+	tmp=$(mktemp "$file.XXXXXX" 2>/dev/null) || { _arch_render; return; }
+	# _arch_index consumes _LIVE_MAP while rendering. Keep the original
+	# mapping for the second check in case a writer changed the archive.
+	( printf '%s\n' "$key" && _arch_render ) > "$tmp"
+	rc=$?
+	if [ "$rc" = 0 ] && [ "$key" = "$(_arch_view_key)" ] &&
+	   sed '1d' "$tmp" | jsonfilter -e "@.$field" >/dev/null 2>&1; then
+		sed '1d' "$tmp"
+		mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp"
+	else
+		rm -f "$tmp"
+		_arch_render
+	fi
 }
 
 _arch_text_one() {
@@ -1976,6 +2074,37 @@ _cnmi_fix() {
 			logger -t 5gmodem "sms: $PORT had CNMI mt=2, set 3,1,0,1,0 so incoming SMS are stored" ;;
 	esac
 }
+# Deletion is optional work. Never trigger AT recovery or read through a
+# lock while another service is dialing. Keep the same fd as at_lock.
+_dj_lock() {
+	_via_mm && return 0
+	[ -n "$PORT" ] && ! at_long_busy "$PORT" && ! mm_assembling "$_TGT_PATH" || return 1
+	[ -z "$_AT_LOCK_HELD" ] && at_lock "$PORT" nowait
+}
+
+# Do not request a second PDU dump for time zones during each deletion.
+_dj_read() {
+	_sms_run 10 $(_smstool) -d "$PORT" -f '%Y-%m-%d %H:%M' -j $_STORE_ARG recv 2>/dev/null | utf8_fix
+}
+
+if [ -n "$_DJ_VERIFY" ]; then
+	_dj_lock || { echo '{"error":"busy"}'; exit 0; }
+	_store_pick
+	_dj_json=$(_dj_read)
+	at_unlock
+	case "$_dj_json" in *'"msg"'*) ;; *) echo '{"error":"read"}'; exit 0 ;; esac
+	if _arch_on; then
+		_arch_merge "$_dj_json"
+		_arch_lock
+		_DJ_ARCH="$(_dj_digest "$_dj_json").$(_dj_archive_digest)"
+		_arch_json
+		_arch_unlock
+		exit 0
+	fi
+	_dj_snapshot "$_dj_json"
+	exit 0
+fi
+
 [ "$BOX" = delete-run ] || [ -n "$_BG_SKIP" ] || [ -n "$_LIVE_HIT" ] || { _store_pick; _cnmi_fix; }
 
 set -- -d "$PORT" -f '%Y-%m-%d %H:%M' -j
@@ -2048,16 +2177,6 @@ case "$BOX" in
 	sent)   _sms_run 45 $(_smstool) "$@" recv SR | utf8_fix; exit $? ;;
 	delete)
 		case "$DEL" in
-			all)
-				_arch_on && _arch_wipe
-				_sms_run 40 $(_smstool) -d "$PORT" delete all
-				for _dl_i in $(_sms_run 45 $(_smstool) "$@" recv \
-						| jsonfilter -e '@.msg[*].index' 2>/dev/null | sort -rn); do
-					case "$_dl_i" in ''|*[!0-9]*) continue ;; esac
-					_sms_run 12 $(_smstool) -d "$PORT" delete "$_dl_i"
-				done
-				_live_drop
-				exit 0 ;;
 			''|*[!0-9]*) echo "bad index" >&2; exit 2 ;;
 			*)
 				if _arch_on; then
@@ -2073,45 +2192,56 @@ case "$BOX" in
 				exit $_dl_rc ;;
 		esac ;;
 	delete-run)
-		_dr_live=""
+		_dr_live=""; _dr_arch=""
 		for _dr_i in $(printf '%s' "$DEL" | tr ',' ' '); do
 			if [ "$_dr_i" -ge "$ARCH_BASE" ]; then
-				_arch_del_index "$_dr_i"
-				_dr_left=""
-				grep -q "^@$_dr_i|" "$(_arch_file)" 2>/dev/null && _dr_left=1
-				if [ -n "$_dr_left" ]; then _dj_fail "$_dr_i" archive ""; else _dj_ok "$_dr_i"; fi
-				_dj_write running
+				_dr_arch="$_dr_arch $_dr_i"
 			else
 				_dr_live="$_dr_live $_dr_i"
 			fi
 		done
+		if [ -n "$_dr_arch" ]; then
+			_arch_ready
+			_arch_lock
+			# The highest archive index can be reused after a trim or deletion.
+			_dr_sig=${_DJ_SNAPSHOT#*.}
+			if [ -z "$_dr_sig" ] || [ "$_dr_sig" != "$(_dj_archive_digest)" ]; then
+				_arch_unlock
+				for _dr_i in $_dr_arch $_dr_live; do _dj_fail "$_dr_i" changed ""; done
+				_dj_write done
+				exit 0
+			fi
+			_arch_drop -v ids="$_dr_arch " '/^@/ { skip = index(ids, " " substr($1, 2) " ") } !skip'
+			for _dr_i in $_dr_arch; do
+				if grep -q "^@$_dr_i|" "$(_arch_file)" 2>/dev/null; then _dj_fail "$_dr_i" archive ""; else _dj_ok "$_dr_i"; fi
+			done
+			_arch_unlock
+			_dj_write running
+		fi
 		[ -n "$_dr_live" ] || { _dj_write done; exit 0; }
 		if _sms_tdtech "$PORT"; then
 			_dr_live=$(printf '%s\n' "$_dr_live" | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -rn)
 		fi
 		_dr_why=""
-		if _via_mm; then
-			_AT_LOCKED=0
-		elif [ -z "$PORT" ]; then
-			_dr_why=noport
+		if ! _dj_lock; then
+			_dr_why=busy
 		else
-			_dr_try=0
-			while [ "$_AT_LOCKED" != 0 ] && [ "$_dr_try" -lt 3 ]; do
-				at_lock "$PORT" 15; _AT_LOCKED=$?
-				_dr_try=$((_dr_try + 1))
-			done
-			[ "$_AT_LOCKED" = 0 ] || _dr_why=busy
+			_store_pick
+			_dr_before=$(_dj_read)
+			# The slot could have been reused between the UI check and
+			# acquiring the port. Never delete on an unverified snapshot.
+			if [ -z "$_DJ_SNAPSHOT" ] || [ "$(_dj_digest "$_dr_before")" != "${_DJ_SNAPSHOT%%.*}" ]; then
+				_dr_why=changed
+			fi
 		fi
 		if [ -n "$_dr_why" ]; then
 			for _dr_i in $_dr_live; do _dj_fail "$_dr_i" "$_dr_why" ""; done
 			_dj_write done
 			exit 0
 		fi
-		_store_pick
-		_dr_before=$(_arch_live_json)
 		_dr_pend=""; _dr_hang=0; _dr_base=$_DJ_DONE
 		for _dr_i in $_dr_live; do
-			if [ "$_dr_hang" -ge 3 ]; then
+			if [ "$_dr_hang" -ge 1 ] || at_long_busy "$PORT"; then
 				_dr_pend="$_dr_pend $_dr_i:noanswer:"
 				continue
 			fi
@@ -2129,7 +2259,9 @@ case "$BOX" in
 			_DJ_DONE=$((_DJ_DONE + 1)); _dj_write running
 		done
 		_live_drop
-		_dr_after=$(_arch_live_json)
+		_dr_after=""
+		if [ "$_dr_hang" = 0 ] && ! at_long_busy "$PORT"; then _dr_after=$(_dj_read); fi
+		at_unlock
 		_dr_seen=""
 		case "$_dr_after" in
 			*'"msg"'*) _dr_seen=1
@@ -2231,15 +2363,9 @@ case "$BOX" in
 	*)
 		if _arch_on; then
 			[ -n "$_BG_SKIP" ] || _arch_merge "$(_arch_live_json)"
-			if [ "$BOX" = unseen ]; then
-				[ -n "$_AT_INH" ] || at_unlock
-				_kb_feed_arch
-				_kb_build
-				_kb_unseen_ul
-				exit 0
-			fi
-			_arch_json
-			exit 0
+			[ -n "$_AT_INH" ] || at_unlock
+			_arch_view
+			exit $?
 		fi
 		[ -n "$_BG_SKIP" ] && exit 0
 		_rv_j=$(_live_json)

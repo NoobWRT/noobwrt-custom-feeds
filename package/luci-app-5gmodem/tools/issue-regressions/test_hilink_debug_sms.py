@@ -32,6 +32,19 @@ hl_sms_web m_1_1 "$SMSPORT"
 '''
         return shell(source, dict(os.environ, **env)).returncode
 
+    def test_huawei_shared_capacity_and_inbox_limits(self):
+        src = function('_huawei_sms_usage', 'hilink.sh')
+        for extra, used, total in [
+                ('<LocalMax>500</LocalMax>', 235, 500),
+                ('<LocalMax>500</LocalMax><LocalMaxInbox>250</LocalMaxInbox>', 230, 250),
+                ('<LocalUsed>240</LocalUsed><LocalMax>500</LocalMax>', 240, 500),
+                ('<LocalMax>100</LocalMax>', 235, ''),
+                ('<SimMax>15</SimMax>', 230, '')]:
+            proc = shell(src + "\necho '<LocalInbox>230</LocalInbox><LocalUnread>200</LocalUnread>"
+                         "<LocalOutbox>3</LocalOutbox><LocalDraft>2</LocalDraft>" + extra + "' | _huawei_sms_usage")
+            self.assertEqual(proc.stdout.strip(), f'<LocalInbox>{used}</LocalInbox><LocalMaxInbox>{total}</LocalMaxInbox>')
+        self.assertNotEqual(shell(src + "\necho '<error/>' | _huawei_sms_usage").returncode, 0)
+
     def test_huawei_sms_uses_web_with_or_without_debug_port(self):
         for vidpid, port in [('12d1:1566', '/dev/null'), ('12d1:14db', '')]:
             self.assertEqual(self.decision(VIDPID=vidpid, ATPORT=port), 0)
@@ -46,7 +59,7 @@ hl_sms_web m_1_1 "$SMSPORT"
 
     def test_sms_actions_reach_web_api_with_debug_metrics(self):
         source = (SHARE / 'smsbridge.sh').read_text()
-        start = source.index('if [ -z "$PORT" ]; then', source.index('delete-start)'))
+        start = source.index('if [ -z "$PORT" ] && [ -z "$_sms_bound" ]; then', source.index('_sms_transport()'))
         stop = source.index('\n[ -n "$PORT" ] || PORT=', start)
         branch = source[start:stop]
         with tempfile.TemporaryDirectory() as temp:
@@ -156,3 +169,24 @@ _port
                                      ('/dev/ttyUSB0', 'at', 0), ('/dev/ttyUSB0;reboot', 'hilink', 1)]:
             result = shell(source, dict(os.environ, VALUE=value, KIND=kind))
             self.assertEqual(result.returncode, expected, value)
+
+
+class SmsPageRouting(unittest.TestCase):
+    def test_explicit_target_wins_over_global_selection(self):
+        src = (SHARE/'smsbridge.sh').read_text().split('_openstick_sms=""')[0]
+        src = src.replace('. "$RES/lib.sh" 2>/dev/null', '')
+        mock = """
+uci() {
+    case "$*" in
+        *active_modem) echo ccci ;;
+        *m_1_1.path) echo 1-1 ;;
+    esac
+}
+"""
+        src += 'echo "$_TGT_PATH/$1/$3"\n'
+        for args, result in [('target 1-1 send 000 target', '1-1/send/target'),
+                             ('send 000 target', 'ccci/send/target')]:
+            proc = shell(mock + 'set -- ' + args + '\n' + src)
+            self.assertEqual(proc.stdout.strip(), result)
+        for args in ('target 2-1 recv', 'target ../bad recv'):
+            self.assertNotEqual(shell(mock + 'set -- ' + args + '\n' + src).returncode, 0)

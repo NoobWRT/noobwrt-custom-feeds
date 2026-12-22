@@ -68,12 +68,12 @@ _hl_src() {
 	_srcip_for "$2" "$1"
 }
 
-# $4: source address already resolved by the caller.
+# Bind Huawei requests to the USB device. A source IP alone can still
+# route to another interface with the same gateway (e.g. Wi-Fi STA).
 _sess_new() {
 	_a="$1"; _d="$2"
-	_src="$4"; [ -n "$_src" ] || _src=$(_srcip_for "$3" "$_a"); [ -n "$_src" ] || _src="$_d"
 	_old_sid=$(cut -f1 "$(_sess_file "$_a" "$3")" 2>/dev/null)
-	_r=$(curl -s --max-time 6 --interface "$_src" -A "$UA" \
+	_r=$(curl -s --noproxy '*' --max-time 6 --interface "if!$_d" -A "$UA" \
 		-H "Cookie: $_old_sid" "http://$_a/api/webserver/SesTokInfo" 2>/dev/null)
 	_sid=$(echo "$_r" | sed -n 's|.*<SesInfo>\(.*\)</SesInfo>.*|\1|p')
 	_tok=$(echo "$_r" | sed -n 's|.*<TokInfo>\(.*\)</TokInfo>.*|\1|p')
@@ -98,7 +98,7 @@ api_get() {
 	_a="$_HC_A"; _d="$_HC_D"; _src="$_HC_S"
 	_s=$(_sess_get "$_a" "$_d" "$2" "$_src") || return 1
 	_sid=$(printf '%s' "$_s" | cut -f1); _tok=$(printf '%s' "$_s" | cut -f2)
-	_out=$(curl -s --max-time 6 --interface "$_src" -A "$UA" \
+	_out=$(curl -s --noproxy '*' --max-time 6 --interface "if!$_d" -A "$UA" \
 		-H "Cookie: $_sid" -H "__RequestVerificationToken: $_tok" \
 		"http://$_a$_ep" 2>/dev/null)
 	_rc=$?
@@ -109,7 +109,7 @@ api_get() {
 		''|*'<code>125002</code>'*|*'<code>125003</code>'*|*'<code>125001</code>'*)
 			_s=$(_sess_new "$_a" "$_d" "$2" "$_src") || return 1
 			_sid=$(printf '%s' "$_s" | cut -f1); _tok=$(printf '%s' "$_s" | cut -f2)
-			_out=$(curl -s --max-time 6 --interface "$_src" -A "$UA" \
+			_out=$(curl -s --noproxy '*' --max-time 6 --interface "if!$_d" -A "$UA" \
 				-H "Cookie: $_sid" -H "__RequestVerificationToken: $_tok" \
 				"http://$_a$_ep" 2>/dev/null)
 			;;
@@ -122,10 +122,9 @@ _hl_post_once() (
 	_a="$1"; _d="$2"; _p="$3"; _ep="$4"; _body="$5"
 	_s=$(cat "$(_sess_file "$_a" "$_p")") || return 1
 	_sid=$(printf '%s' "$_s" | cut -f1); _tok=$(printf '%s' "$_s" | cut -f2)
-	_src=$(_srcip_for "$_p" "$_a"); [ -n "$_src" ] || _src="$_d"
 	_hdr=$(mktemp "$CACHE_DIR/hlheaders.XXXXXX") || return 1
 	trap 'rm -f "$_hdr"' EXIT
-	_out=$(curl -s --max-time 10 --interface "$_src" -A "$UA" \
+	_out=$(curl -s --noproxy '*' --max-time 10 --interface "if!$_d" -A "$UA" \
 		-D "$_hdr" -H "Cookie: $_sid" -H "__RequestVerificationToken: $_tok" \
 		-H "X-Requested-With: XMLHttpRequest" -H "Referer: http://$_a/html/smsinbox.html" \
 		-H "Content-Type: text/xml; charset=UTF-8" \
@@ -152,8 +151,7 @@ _hl_login() (
 	fi
 	_s=$(cat "$(_sess_file "$_a" "$_p")") || return 1
 	_sid=$(printf '%s' "$_s" | cut -f1); _tok=$(printf '%s' "$_s" | cut -f2)
-	_src=$(_srcip_for "$_p" "$_a"); [ -n "$_src" ] || _src="$_d"
-	_state=$(curl -s --max-time 6 --interface "$_src" -A "$UA" \
+	_state=$(curl -s --noproxy '*' --max-time 6 --interface "if!$_d" -A "$UA" \
 		-H "Cookie: $_sid" -H "__RequestVerificationToken: $_tok" \
 		"http://$_a/api/user/state-login" 2>/dev/null)
 	_type=$(printf '%s' "$_state" | xval password_type)
@@ -186,7 +184,18 @@ api_post() (
 	_d=$(_netdev_for "$_p") || return 1
 	_lock="$(_sess_file "$_a" "$_p").post.lock"
 	exec 7>"$_lock" || return 1
-	flock -n 7 || { echo '<error><code>busy</code></error>'; return 1; }
+	# Only this path returns 75, before sending any HTTP request.
+	# Short contention on an inbox read need not discard previous pages.
+	_wait=0
+	until flock -n 7; do
+		if [ "$_ep" = /api/sms/sms-list ] && [ "$_wait" -lt 2 ]; then
+			_wait=$((_wait + 1))
+			sleep 1
+			continue
+		fi
+		echo '<error><code>busy</code></error>'
+		return 75
+	done
 	_s=$(_sess_new "$_a" "$_d" "$_p") || return 1
 	_out=$(_hl_post_once "$_a" "$_d" "$_p" "$_ep" "$_body")
 	case "$(printf '%s' "$_out" | xval code)" in
@@ -829,9 +838,30 @@ asr_sms_list() {
 	mv -f "$_al_map.n" "$_al_map" 2>/dev/null
 }
 
+# Only counts, never request the inbox to measure capacity. Some Huawei
+# versions share LocalMax across all folders, others expose a separate
+# inbox limit. Unread messages are already included in LocalInbox.
+_huawei_sms_usage() {
+	tr -d '\r' | awk -F '>' 'BEGIN { RS="<" }
+		$1 ~ /^Local(Inbox|Outbox|Draft|Deleted|MaxInbox|Max|Used)$/ {
+			v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+			if (v ~ /^[0-9]+$/ && length(v)<=8) a[$1]=v+0
+		}
+		END {
+			if (!("LocalInbox" in a)) exit 1
+			used=a["LocalInbox"]; cap=a["LocalMaxInbox"]
+			if (cap+0<=0 && a["LocalMax"]+0>0) {
+				cap=a["LocalMax"]
+				used=("LocalUsed" in a && a["LocalUsed"]>=used) ? a["LocalUsed"] : used+a["LocalOutbox"]+a["LocalDraft"]+a["LocalDeleted"]
+			}
+			if (cap+0<=0 || used>cap) cap=""
+			printf "<LocalInbox>%d</LocalInbox><LocalMaxInbox>%s</LocalMaxInbox>\n",used,cap
+		}'
+}
+
 asr_sms_count() {
 	_ac_n=$(asr_sms_list in "$1" | jsonfilter -e '@.msg[*].index' 2>/dev/null | wc -l)
-	printf '<LocalInbox>%s</LocalInbox><LocalMaxInbox>100</LocalMaxInbox>\n' "${_ac_n:-0}"
+	printf '<LocalInbox>%s</LocalInbox>\n' "${_ac_n:-0}"
 }
 
 _asr_sms_raw() {
@@ -1765,6 +1795,41 @@ netgear_metrics_json() {
 	printf '}\n'
 }
 
+# Shared by the pure web and AT+HiLink collectors. Never use the configured
+# LTEBand mask as evidence of the current band. Accept LTE channel zero.
+_huawei_radio() {
+	tr -d '\r' | awk -F '>' 'BEGIN { RS="<" }
+		function metric(x,lo,hi) {
+			sub(/dBm?$/, "", x)
+			return (x ~ /^-?[0-9]+([.][0-9]+)?$/ && x+0>=lo && x+0<=hi) ? x : ""
+		}
+		$1 ~ /^(mode|band|earfcn|pci|dlbandwidth|txpower|tac|cqi0|cell_id|rsrp|rsrq|rssi|sinr)$/ {
+			v=$2; sub(/[[:space:]]+$/, "", v); f[$1]=v
+		}
+		END {
+			if (f["mode"] ~ /^(0|1|2|3|4|5|6)$/) exit
+			b=f["band"]; ch=f["earfcn"]; p=f["pci"]; bw=f["dlbandwidth"]
+			t=f["tac"]; q=f["cqi0"]; cid=f["cell_id"]
+			sub(/^[bB]/,"",b)
+			if (b !~ /^[0-9]+$/ || b+0<1 || b+0>88) b=""
+			sub(/^DL: */,"",ch); sub(/ +UL:.*/,"",ch)
+			if (ch !~ /^[0-9]+$/ || ch+0>70645) ch=""
+			if (p !~ /^[0-9]+$/ || p+0>503) p=""
+			sub(/ *MHz$/,"",bw)
+			if (bw !~ /^[0-9]+([.][0-9]+)?$/ || bw+0<=0) bw=""
+			if (match(f["txpower"],/PPusch: *-?[0-9]+dBm/)) {
+				tx=substr(f["txpower"],RSTART,RLENGTH)
+				sub(/^PPusch: */,"",tx); sub(/dBm$/,"",tx)
+			}
+			if (t !~ /^[0-9]+$/ || t+0>65535) t=""
+			if (q !~ /^[0-9]+$/ || q+0>15) q=""
+			if (cid !~ /^[0-9]+$/ || cid+0>268435455) cid=""
+			print b "|" ch "|" p "|" bw "|" tx "|" t "|" q "|" cid "|" \
+				metric(f["rsrp"],-156,-20) "|" metric(f["rsrq"],-43,3) "|" \
+				metric(f["rssi"],-140,-1) "|" metric(f["sinr"],-30,50)
+		}'
+}
+
 metrics_json() {
 	_HLP=$(_hl_path "$1")
 	case "$(_web_api "$_HLP")" in
@@ -1821,7 +1886,9 @@ metrics_json() {
 	_rsrq=$(printf '%s' "$_sig" | xval rsrq | tr -cd '0-9.-')
 	_sinr=$(printf '%s' "$_sig" | xval sinr | tr -cd '0-9.-')
 	_rssi=$(printf '%s' "$_sig" | xval rssi | tr -cd '0-9-')
-	_pci=$(printf '%s' "$_sig" | xval pci)
+	IFS='|' read -r _lband _learfcn _pci _ldlbw _htx _htac _hcqi _hcid _other <<EOF
+$(printf '%s' "$_sig" | _huawei_radio)
+EOF
 	_cid=$(printf '%s' "$_sig" | xval cell_id | tr -cd '0-9')
 	_cid_hex=""; _enb=""; _sect=""
 	if [ -n "$_cid" ]; then
@@ -1830,9 +1897,6 @@ metrics_json() {
 		_sect=$(( _cid & 255 ))
 	fi
 
-	_lband=$(printf '%s' "$_sig" | xval band | tr -cd '0-9')
-	_learfcn=$(printf '%s' "$_sig" | xval earfcn | sed -n 's/^[^0-9]*\([0-9][0-9]*\).*/\1/p')
-	_ldlbw=$(printf '%s' "$_sig" | xval dlbandwidth | tr -cd '0-9.')
 	_lpband=""; _lbw=""
 	if [ -n "$_lband" ]; then
 		_lpband="B$_lband"
@@ -1907,7 +1971,7 @@ metrics_json() {
 	printf '"signal":"%s",' "$_pct"
 	printf '"rsrp":"%s","rsrq":"%s","sinr":"%s","rssi":"%s",' \
 		"$_rsrp" "$_rsrq" "$_sinr" "$_rssi"
-	printf '"pci":"%s",' "$_pci"
+	printf '"pci":"%s","cqi":"%s","tac_dec":"%s","txpower":"%s",' "$_pci" "$_hcqi" "$_htac" "${_htx:+$_htx dBm}"
 	printf '"pband":"%s","earfcn":"%s","bandwidth":"%s",' "$_lpband" "$_learfcn" "$_lbw"
 	printf '"cid_dec":"%s","cid_hex":"%s",' "$_cid" "$_cid_hex"
 	printf '"enbid":"%s","sector":"%s",' "$_enb" "$_sect"
@@ -1931,23 +1995,56 @@ metrics_json() {
 	printf '}\n'
 }
 
-sms_list() {
-	case "$1" in out) _box=2 ;; *) _box=1 ;; esac
-	_r=$(api_post /api/sms/sms-list \
-		"<PageIndex>1</PageIndex><ReadCount>50</ReadCount><BoxType>$_box</BoxType>\
+# Page size is a request. Some firmware returns fewer rows even on a full
+# page. Use the folder count, never the capacity or all-folder usage.
+_huawei_sms_pages() {
+	local box tag total page=1 got=0 reply size first previous="" code advertised
+	case "$1" in out) box=2; tag=LocalOutbox ;; *) box=1; tag=LocalInbox ;; esac
+	total=$(api_get /api/sms/sms-count "$2" | xval "$tag")
+	case "$total" in ''|*[!0-9]*|?????????*) total="" ;; esac
+	while [ "$page" -le 100 ]; do
+		reply=$(api_post /api/sms/sms-list \
+			"<PageIndex>$page</PageIndex><ReadCount>50</ReadCount><BoxType>$box</BoxType>\
 <SortType>0</SortType><Ascending>0</Ascending><UnreadPreferred>0</UnreadPreferred>" "$2")
-	_code=$(printf '%s' "$_r" | xval code)
-	if [ -n "$_code" ]; then
-		printf '{"error":"Huawei SMS API: %s"}\n' "$(jsafe "$_code")"
-		return 0
-	fi
-	case "$_r" in
-		*'<response>'*'</response>'*) ;;
-		*) echo '{"error":"Invalid or empty Huawei SMS response"}'; return 0 ;;
-	esac
-	printf '%s' "$_r" | tr -d '\r' | sed 's|<|\
+		if [ "$?" = 75 ]; then echo '<PageError>locked'; return 1; fi
+		case "$reply" in
+			*'<response>'*'</response>'*) ;;
+			*) code=$(printf '%s' "$reply" | xval code)
+			   case "$code" in ''|*[!0-9a-zA-Z_-]*) ;; *) echo "<PageError>$code" ;; esac
+			   return 1 ;;
+		esac
+		size=$(printf '%s' "$reply" | awk 'BEGIN{RS="<"} /^Message>/{n++} END{print n+0}')
+		# Count may mean either page length or folder total.
+		if [ "$page" -eq 1 ] && [ -z "$total" ]; then
+			advertised=$(printf '%s' "$reply" | xval Count)
+			case "$advertised" in
+				''|*[!0-9]*|?????????*) ;;
+				*) [ "$advertised" -le "$size" ] || total=$advertised ;;
+			esac
+		fi
+		if [ "$size" -gt 0 ]; then
+			first=$(printf '%s' "$reply" | xval Index)
+			[ -n "$first" ] && [ "$first" != "$previous" ] || return 1
+			previous=$first
+		fi
+		printf '%s\n' "$reply"
+		got=$((got + size))
+		if [ -n "$total" ]; then
+			[ "$got" -eq "$total" ] && break
+			[ "$got" -lt "$total" ] && [ "$size" -gt 0 ] || return 1
+		elif [ "$size" -lt 50 ]; then
+			break
+		fi
+		page=$((page + 1))
+	done
+	[ "$page" -le 100 ] && echo "<PagesComplete>$got"
+}
+
+sms_list() {
+	_huawei_sms_pages "$1" "$2" | tr -d '\r' | sed 's|<|\
 <|g' | LC_ALL=C awk '
-		BEGIN { printf "{\"msg\":["; first = 1; inc = 0 }
+		/^<PagesComplete>[0-9]+$/ { sub(/^<PagesComplete>/, ""); expected=$0+0; complete=1 }
+		/^<PageError>[0-9a-zA-Z_-]+$/ { sub(/^<PageError>/, ""); err=$0 }
 		function esc(v,   o, i, c) {
 			o = ""
 			for (i = 1; i <= length(v); i++) {
@@ -2003,11 +2100,20 @@ sms_list() {
 		}
 		/^<\/Message>/ {
 			inc=0
-			if (idx == "" || idx ~ /[^0-9]/) next
-			if (!first) printf ",\n"; first = 0
-			printf "{\"index\":%s,\"sender\":\"%s\",\"timestamp\":\"%s\",\"reference\":0,\"part\":1,\"total\":1,\"content\":\"%s\"}", idx, esc(xdec(ph)), esc(dt), esc(xdec(txt))
+			if (idx !~ /^[0-9]+$/ || seen[idx+0]++) { bad=1; exit }
+			rows[++n]=sprintf("{\"index\":%s,\"sender\":\"%s\",\"timestamp\":\"%s\",\"reference\":0,\"part\":1,\"total\":1,\"content\":\"%s\"}", idx+0, esc(xdec(ph)), esc(dt), esc(xdec(txt)))
 		}
-		END { print "]}" }'
+		END {
+			if (bad || !complete || n != expected) {
+				if (err == "locked") print "{\"error\":\"busy\"}"
+				else if (err != "") printf "{\"error\":\"Huawei SMS API: %s\"}\n", err
+				else print "{\"error\":\"Incomplete or changing Huawei SMS list\"}"
+				exit
+			}
+			printf "{\"msg\":["
+			for (i=1; i<=n; i++) printf "%s%s", (i>1 ? ",\n" : ""), rows[i]
+			print "]}"
+		}'
 }
 
 sms_send() {
@@ -2025,6 +2131,7 @@ sms_send() {
 
 sms_delete() {
 	_r=$(api_post /api/sms/delete-sms "<Index>$1</Index>" "$2")
+	if [ "$?" = 75 ]; then echo '{"success":false,"unsent":true}'; return 1; fi
 	case "$_r" in
 		*'<response>OK</response>'*) echo '{"success":true}' ;;
 		*) printf '{"success":false,"code":"%s"}\n' "$(printf '%s' "$_r" | xval code)" ;;
@@ -2144,7 +2251,7 @@ zte_sms_count() {
 		case "$_zc_su" in ''|0) ;; *) _zc_u="$_zc_su"; _zc_m=$(_zj "$_zc_r" sms_sim_total); _zc_s=SM ;; esac ;;
 	esac
 	printf '<LocalInbox>%s</LocalInbox><LocalMaxInbox>%s</LocalMaxInbox><LocalStore>%s</LocalStore>\n' \
-		"${_zc_u:-0}" "${_zc_m:-100}" "$_zc_s"
+		"${_zc_u:-0}" "$_zc_m" "$_zc_s"
 }
 
 _zte_ucs2hex() {
@@ -2349,7 +2456,7 @@ tenda_sms_list() {
 
 tenda_sms_count() {
 	_tc_n=$(tenda_sms_list in "$1" | jsonfilter -e '@.msg[*].index' 2>/dev/null | wc -l)
-	printf '<LocalInbox>%s</LocalInbox><LocalMaxInbox>100</LocalMaxInbox>\n' "${_tc_n:-0}"
+	printf '<LocalInbox>%s</LocalInbox>\n' "${_tc_n:-0}"
 }
 
 tenda_sms_send() {
@@ -3441,6 +3548,7 @@ case "$1" in
 			api) _asr_api "$_a" GET "$3" "" "$5" ;;
 		esac ;;
 	addr)        _addr_for "$2" ;;
+	huawei-radio) api_get /api/device/signal "$2" | _huawei_radio ;;
 	get)         api_get "$2" "$3" ;;
 	connect)
 		case "$(_web_api "$2")" in
@@ -3486,7 +3594,7 @@ case "$1" in
 	smscount)    case "$(_web_api "$2")" in
 			asr) asr_sms_count "$2" ;;
 			zte|mt60|yota-zte) if _is_tenda "$2"; then tenda_sms_count "$2"; else zte_sms_count "$2"; fi ;;
-			*) api_get /api/sms/sms-count "$2" ;;
+			*) api_get /api/sms/sms-count "$2" | _huawei_sms_usage ;;
 		esac ;;
 	smssend)     case "$(_web_api "$4")" in
 			asr) asr_sms_send "$2" "$3" "$4" ;;

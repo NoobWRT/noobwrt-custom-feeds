@@ -79,8 +79,9 @@ function ussdDecodeHex(hex, dcs) {
 
 function ussdReadReply(stdout) {
 	var txt = String(stdout || '');
-	var m = txt.match(/\+CUSD:\s*(\d+)\s*,\s*"([^"]*)"\s*,\s*(\d+)/);
+	var m = txt.match(/\+CUSD:\s*(\d+)\s*,\s*"([^"]*)"(?:\s*,\s*(\d+))?/);
 	if (m) {
+		if (m[3] == null) return m[2];
 		var d = ussdDecodeHex(m[2], parseInt(m[3], 10));
 		return (d != null) ? d : m[2];
 	}
@@ -499,6 +500,9 @@ return view.extend({
 					if (fgError === 'No 3G registration. USSD was not sent.') { fgError = _('No 3G registration. USSD was not sent.'); }
 					else if (fgError === 'Could not restore the previous network mode. Check the modem before retrying.') { fgError = _('Could not restore the previous network mode. Check the modem before retrying.'); }
 					else if (fgError === 'Cannot switch to 3G. USSD was not sent.') { fgError = _('Cannot switch to 3G. USSD was not sent.'); }
+					else if (fgError === 'USSD is not supported by the network.') {
+						fgError = _('USSD unavailable') + ' (+CUSD: 4)';
+					}
 					else if (fgError === 'No USSD reply from FG360. Check incoming SMS.') {
 						fgError = _('No USSD reply from FG360. Check incoming SMS.');
 					}
@@ -797,7 +801,7 @@ return view.extend({
 
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40226, [ editors, smssettings, modemtabs, mutil ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40228, [ editors, smssettings, modemtabs, mutil ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {

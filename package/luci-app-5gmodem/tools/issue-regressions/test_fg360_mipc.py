@@ -1,6 +1,7 @@
 """Offline FG360 tests. Only synthetic identifiers and PDUs."""
 import json
 import os
+import signal
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,6 +26,27 @@ RAW = ('+CPMS: "SM", 1, 15, "SM", 1, 15\r\nOK\r\n+CMGF: 0\r\nOK\r\n'
 
 @unittest.skipUnless(shutil.which('ucode'), 'requires ucode')
 class Bridge(unittest.TestCase):
+    def test_metrics_timeout_preserves_only_completed_blocks(self):
+        payload = dict(modem=dict(sim='READY'), network=dict(act=7), wan=dict(up=False))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'read.uc'
+            helper = Path(tmp)/'mipc'
+            path.write_text((SHARE/'fg360-telstra.uc').read_text().replace(
+                '/usr/share/5gmodem/fg360-mipc', str(helper)))
+            def read(end):
+                helper.write_text('#!/bin/sh\n'
+                                  'printf "### AT+CGSN\\n000000000000000\\nOK\\n"\n'
+                                  'printf "### AT+CIMI\\n123456789012345\\n"\n' + end + '\n')
+                helper.chmod(0o755)
+                return json.loads(subprocess.check_output(
+                    ['ucode', path, '', '', '', '', '1'], input=json.dumps(payload),
+                    text=True, timeout=3))
+            result = read('kill -ALRM $$')
+            self.assertEqual(result.get('imei'), '000000000000000')
+            self.assertNotIn('imsi', result)
+            for failure in ('exit 75', 'exit 7', 'kill -TERM $$'):
+                self.assertNotIn('imei', read(failure))
+
     def inbox(self, data, *args):
         return subprocess.run(['ucode', SHARE / 'fg360-inbox.uc', *args], input=data,
                               capture_output=True, text=True, timeout=4)
@@ -106,6 +128,7 @@ class Native(unittest.TestCase):
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <signal.h>
 static char command[600];
 int mipc_init(const char *s) { return 0; }
 void mipc_deinit(void) {}
@@ -115,6 +138,7 @@ int mipc_msg_add_tlv(void *r,uint16_t t,uint16_t n,const void *s) {
 }
 void mipc_msg_set_timeout_once(uint32_t t) {}
 void *mipc_msg_sync_timeout(void *r) {
+    if (getenv("ALARM_AT") && !strcmp(command,getenv("ALARM_AT"))) raise(SIGALRM);
     if (!strcmp(command,"AT+CPMS?")) return "+CPMS: \"SM\", 1, 15,\r\nOK\r\n";
     if (!strcmp(command,"AT+CMGF?")) return "+CMGF: 0\r\nOK\r\n";
     if (!strncmp(command,"AT+CMGR=",8)) return "+CMGR: 0,,16\r\n@PDU@\r\nOK\r\n";
@@ -125,7 +149,15 @@ void *mipc_msg_sync_timeout(void *r) {
 void *mipc_msg_get_val_ptr(void *r,uint16_t t,uint16_t *n) { if(!t) return NULL; *n=strlen(r); return r; }
 void mipc_msg_deinit(void *r) {}
 int mipc_msg_register_ind_api(int s,int t,void (*cb)(void*,void*),void *u,int x) {
-    if (s==0x20) cb("+CUSD: 0,\"sample\",15",NULL);
+    if (getenv("FRAME")) {
+        if (s==0x10) {
+            if (!getenv("NO_START")) cb("+CIREPI:0\r\n",u);
+            cb(getenv("FRAME"),getenv("WRONG_CHANNEL") ? NULL : u);
+            if (getenv("EXTRA")) cb("+OTHER: 1",u);
+            if (!getenv("NO_END")) cb("+CIREPI:1\r\n",u);
+        }
+    }
+    if (s==0x20) cb(getenv("URC") ? getenv("URC") : "+CUSD: 0,\"sample\",15",u);
     return 0;
 }
 '''.replace('@PDU@', PDU))
@@ -135,6 +167,23 @@ int mipc_msg_register_ind_api(int s,int t,void (*cb)(void*,void*),void *u,int x)
     def invoke(self, action, data='', **env):
         return subprocess.run(['./mipc',action],cwd=self.root,input=data+'\n',timeout=3,
                               env=env,capture_output=True,text=True)
+
+    def test_alarm_in_metrics_batch(self):
+        result = self.invoke('metrics', ALARM_AT='AT+ICCID')
+        self.assertEqual(result.returncode, -signal.SIGALRM)
+        self.assertEqual(result.stdout, '### AT+CGSN\nOK\n\n### AT+CIMI\nOK\n\n')
+        self.assertEqual(self.invoke('metrics', ALARM_AT='AT+CGSN').stdout, '')
+        self.assertEqual(self.invoke('metrics').returncode, 0)
+
+    def test_profile_allowlist(self):
+        for value in (0, 1):
+            self.assertEqual(self.invoke(f'AT+ESBP=5,"SBP_SKIP_GLOBAL_SKU_CA_BAND_CUSTOMIZATION",{value}').returncode, 0)
+        for name in ('SBP_CHECKING_CA_WITH_RF_CAP', 'SBP_SKIP_GLOBAL_SKU_CA_BAND_CUSTOMIZATION'):
+            self.assertEqual(self.invoke(f'AT+ESBP=7,"{name}"').returncode, 0)
+        for cmd in ('AT+ESBP=5,"SBP_CHECKING_CA_WITH_RF_CAP",0',
+                    'AT+ESBP=5,"SBP_SKIP_CA_CUSTOMIZATION",1',
+                    'AT+ESBP=5,"SBP_SKIP_GLOBAL_SKU_CA_BAND_CUSTOMIZATION",2'):
+            self.assertEqual(self.invoke(cmd).returncode, 3)
 
     def test_radio_commands(self):
         for command in ['AT+EMMCHLCK=1,7,0,1200,0','AT+EMMCHLCK=0','AT+E5GOPT=7',
@@ -170,8 +219,32 @@ int mipc_msg_register_ind_api(int s,int t,void (*cb)(void*,void*),void *u,int x)
         self.assertNotEqual(refused.returncode,0)
         self.assertEqual(self.invoke('send','0011000281000008AA020041').returncode,0)
 
+    def test_framed_ucs2_on_primary_channel(self):
+        frame = '\r\n041F04400438043204350442\r\n'
+        result = self.invoke('ussd', '*000#', FRAME=frame)
+        self.assertIn('+CUSD: 0,"041F04400438043204350442",72', result.stdout)
+        self.assertEqual(result.stdout.count('+CUSD:'), 1)
+        self.assertEqual(result.stderr.count('AT+CUSD='), 1)
+        for flag in ('NO_START','NO_END','WRONG_CHANNEL','EXTRA'):
+            self.assertIn('sample', self.invoke('ussd','*000#',FRAME=frame,**{flag:'1'}).stdout)
+        for invalid in ('041F', '\r\n123456\r\n', '\r\nZZZZ\r\n', '\r\n'+'0041'*257+'\r\n'):
+            self.assertIn('sample', self.invoke('ussd','*000#',FRAME=invalid).stdout)
+
+    def test_late_network_refusal(self):
+        # Exercise the actual wait budget without sleeping in the test.
+        code = (self.root/'main.c').read_text()
+        self.assertIn('poll(&fd, 1, 30000)',code)
+        self.assertIn('alarm(ussd ? 38',code)
+        result = self.invoke('ussd','*000#',URC='+CUSD: 4\r\n')
+        self.assertIn('+CUSD: 4',result.stdout)
+        self.assertEqual(result.stderr.count('AT+CUSD='),1)
+
     def test_async_ussd_and_rejections(self):
         self.assertIn('+CUSD:', self.invoke('ussd','*000#').stdout)
+        merged = self.invoke('ussd','*000#',URC='+OTHER: 0\r\n +CUSD: 2,"a\nb",15\r\n+NEXT: 1')
+        self.assertIn('+CUSD: 2,"a\nb",15',merged.stdout)
+        self.assertNotIn('+OTHER',merged.stdout)
+        self.assertNotIn('+NEXT',merged.stdout)
         for action,data in [('ussd','1;AT'),('AT+CMGD=1',''),('send','0'),('delete','all')]:
             result = self.invoke(action,data)
             self.assertNotEqual(result.returncode,0)
@@ -194,6 +267,14 @@ class Services(unittest.TestCase):
             self.assertNotEqual(run('OK').returncode,0)
             self.assertTrue(json.loads(run('OK\n+CUSD: 1,"menu",15').stdout)['actionRequired'])
 
+            terminal = json.loads(run('OK\r\n+CUSD: 2, "message\nline"').stdout)
+            self.assertFalse(terminal['actionRequired'])
+            self.assertIn('message\nline', terminal['reply'])
+            for code in (2,3,4,5):
+                result = run(f'OK\n+CUSD: {code}')
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn('error',json.loads(result.stdout))
+
     def test_firmware_gps(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -214,6 +295,9 @@ class Services(unittest.TestCase):
             self.assertEqual(run('caps')['family'],'fg360')
             (base/'sleep').write_text('#!/bin/sh\nexit 0\n')
             (base/'sleep').chmod(0o755)
+            # Minimal OpenWrt images have BusyBox date -r but no stat applet.
+            (base/'stat').write_text('#!/bin/sh\nexit 127\n')
+            (base/'stat').chmod(0o755)
             nmea.write_text('stale')
             self.assertEqual(run('on')['ok'], 0)
             self.assertFalse((base/'on').exists())

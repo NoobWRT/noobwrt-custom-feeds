@@ -63,7 +63,7 @@ function server(call, openWeb) {
 		}
 		(state.peers || []).forEach(function(peer) {
 			box.append(E('div', { style: 'display:flex;align-items:center;gap:12px;flex-wrap:wrap' }, [
-				E('span', {}, peer.name + ' · ' + peer.id.slice(-6)),
+				E('span', { 'class': 'tg-private-field' }, peer.name + ' · ' + peer.id.slice(-6)),
 				button(_('Revoke access'), function() { act('revoke', peer.id); })
 			]));
 		});
@@ -167,7 +167,7 @@ function client(info, send, launch) {
 }
 
 return baseclass.extend({
-	API: 40228,
+	API: 40243,
 	server: server,
 	client: client,
 	webButton: webButton,

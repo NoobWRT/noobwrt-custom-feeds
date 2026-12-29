@@ -510,7 +510,7 @@ var CACHED_RES = [
 	'view/modem5g/readsms.js', 'view/modem5g/sendsms.js', 'view/modem5g/sendussd.js',
 	'view/modem5g/sendat.js',
 	'view/modem5g/atexplain.js',
-	'view/modem5g/networkcard.js', 'view/modem5g/workbench.js', 'view/modem5g/bandsui.js', 'view/modem5g/healthform.js', 'view/modem5g/buttons.js',
+	'view/modem5g/networkcard.js', 'view/modem5g/workbench.js', 'view/modem5g/privacy.js', 'view/modem5g/bandsui.js', 'view/modem5g/healthform.js', 'view/modem5g/buttons.js',
 	'view/modem5g/align.js', 'view/modem5g/5gstats.js', 'view/modem5g/modem.css',
 	'view/modem5g/fresh.js', 'view/modem5g/icons.js', 'view/modem5g/netarrange.js',
 	'view/modem5g/mobileview.js', 'view/modem5g/page-buttons.css', 'view/modem5g/page-esim.css',
@@ -1098,7 +1098,7 @@ if (L.env && L.env.standalone && typeof L.env.renderWebSettings === 'function') 
 return view.extend({
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40228, [ extip, healthform, modemtabs, mutil, usbpairs ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40243, [ extip, healthform, modemtabs, mutil, usbpairs ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {

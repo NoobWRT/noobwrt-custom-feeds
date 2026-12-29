@@ -354,6 +354,20 @@ uplink_verdict() {
 	echo "--- internet watchdog ---"
 	echo "settings: ${_uv_cfg:-(no answer)}"
 	if [ -d /tmp/5gmodem/health ]; then
+		(
+			dir=/tmp/5gmodem/health
+			read -r now _ </proc/uptime
+			now=${now%%.*}
+			for f in "$dir"/.recovery_*; do
+				[ -s "$f" ] || continue
+				name=${f##*/.recovery_}
+				[ -f "$dir/$name" ] || continue
+				read -r reason due < "$f" || continue
+				case "$due" in ''|*[!0-9]*) continue ;; esac
+				[ "$due" -gt "$now" ] || due=$now
+				echo "recovery $name $reason $((due-now))"
+			done
+		)
 		for _uv_f in /tmp/5gmodem/health/*; do
 			[ -f "$_uv_f" ] || continue
 			case "$_uv_f" in */.t) continue ;; esac
@@ -466,6 +480,25 @@ dns_verdict() {
 	else
 		echo "  no hits in the log"
 	fi
+}
+
+# Read the data interface, including MBIM and USB Ethernet. These are
+# kernel network counters, not a count of physical USB bus resets.
+usb_link_counters() {
+	local net key value
+	for net in /sys/class/net/*; do
+		[ -f "$net/device/bInterfaceNumber" ] || [ -f "$net/qmi/raw_ip" ] || continue
+		printf '%s:' "${net##*/}"
+		for key in mtu statistics/rx_packets statistics/tx_packets statistics/rx_errors \
+			statistics/rx_over_errors statistics/rx_length_errors statistics/rx_dropped \
+			statistics/tx_errors statistics/tx_dropped; do
+			read -r value 2>/dev/null < "$net/$key" || continue
+			case "$value" in ''|*[!0-9]*) continue ;; esac
+			printf ' %s=%s' "${key##*/}" "$value"
+		done
+		echo
+	done
+	return 0
 }
 
 qmi_format_verdict() {
@@ -870,38 +903,16 @@ fastboot_verdict() {
 	for _fb_d in /sys/bus/usb/devices/[0-9]*; do
 		[ -f "$_fb_d/idVendor" ] || continue
 		_fb_id="$(cat "$_fb_d/idVendor" 2>/dev/null):$(cat "$_fb_d/idProduct" 2>/dev/null)"
-		case "$_fb_id" in
-			413c:81e1|05c6:9008|1199:9070)
-				_fb="$_fb  $_fb_id $(cat "$_fb_d/manufacturer" 2>/dev/null) $(cat "$_fb_d/product" 2>/dev/null)$_fb_nl" ;;
-			*)
-				if [ "$(cat "$_fb_d/bNumInterfaces" 2>/dev/null | tr -d ' ')" = "1" ]; then
-					for _fb_i in "$_fb_d":*.0; do
-						[ -f "$_fb_i/bInterfaceSubClass" ] || continue
-						[ "$(cat "$_fb_i/bInterfaceClass" 2>/dev/null)" = "ff" ] || continue
-						[ "$(cat "$_fb_i/bInterfaceSubClass" 2>/dev/null)" = "42" ] || continue
-						[ "$(cat "$_fb_i/bInterfaceProtocol" 2>/dev/null)" = "03" ] || continue
-						[ -e "$_fb_i/driver" ] && continue
-						_fb="$_fb  $_fb_id $(cat "$_fb_d/manufacturer" 2>/dev/null) $(cat "$_fb_d/product" 2>/dev/null) (fastboot composition)$_fb_nl"
-					done
-				fi ;;
-		esac
+		if [ "$_fb_id" = 05c6:9008 ]; then
+			_fb="$_fb  $_fb_id EDL (never automatically restarted)$_fb_nl"
+		elif _fb_normal=$(profile_usb_ids "fastboot=${_fb_id%:*}${_fb_id#*:}") && [ -n "$_fb_normal" ]; then
+			_fb="$_fb  $_fb_id possible Fastboot, expected normal USB ID $_fb_normal$_fb_nl"
+		fi
 	done
-	if [ -z "$_fb" ]; then
-		echo "no modems in bootloader mode"
-		return
-	fi
+	[ -n "$_fb" ] || { echo "No known modem bootloader detected"; return; }
 	printf '%s' "$_fb"
-	echo "PROBLEM: the device exposes a BOOTLOADER composition (fastboot/EDL) instead of"
-	echo "a modem - hence no ports, and it never shows up in the modem list."
-	echo "On the Huasifei WH3000 Pro board (M.2 slot) the cause is hardware: pin 67 is"
-	echo "tied to ground, and the modem enters the bootloader on EVERY boot."
-	echo "Since version 2.4.27 the app brings such a modem out of the bootloader BY ITSELF,"
-	echo "without the fastboot package (OpenWrt feeds do not carry one): the protocol"
-	echo "command is sent over usb-serial (on hotplug, at most once a minute,"
-	echo "up to 3 attempts; switch it off with: uci set"
-	echo "5gmodem.@5gmodem[0].fastboot_rescue='0'). EDL (05c6:9008) is never"
-	echo "touched. The app never puts a modem INTO the bootloader: flashing modes"
-	echo "are not our business."
+	echo "Bootloader mode is distinct from FCC authentication. Check M.2 boot pins if it recurs."
+	echo "Disable rescue before flashing with 5gmodem.@5gmodem[0].fastboot_rescue=0."
 }
 
 power_state_verdict() {
@@ -996,9 +1007,8 @@ proxy_verdict() {
 	_pvproto=$(uci -q get "network.$(uci -q get 5gmodem.@5gmodem[0].network).proto" 2>/dev/null)
 	if proto_in direct "$_pvproto"; then
 		echo "WARNING: the interface runs protocol '$_pvproto', which opens"
-		echo "  /dev/cdc-wdm* directly, while the proxy above holds the same device."
-		echo "  That is what produces 'mbim message timeout'. Cure: killall mbim-proxy qmi-proxy,"
-		echo "  then ifup the interface you need."
+		echo "  /dev/cdc-wdm* directly. Check whether a proxy holds this particular port."
+		echo "  A proxy may belong to another modem or ModemManager."
 	else
 		echo "(interface protocol '$_pvproto' - a proxy usually does not bother it)"
 	fi
@@ -1481,17 +1491,17 @@ fcclock_verdict() {
 	[ -n "$_fl_up" ] && _fl_vp="$(cat "/sys/bus/usb/devices/$_fl_up/idVendor" 2>/dev/null):$(cat "/sys/bus/usb/devices/$_fl_up/idProduct" 2>/dev/null)"
 	case "$(profile_get "$_fl_vp" fcc)" in
 		foxconn)
-			echo "Dell DW5821e / Foxconn T77W968 ($_fl_vp): this family DOES have an FCC lock, but it"
-			echo "cannot be read over AT - it is lifted with the QMI command 'Foxconn set FCC"
-			echo "authentication', and a locked module keeps the radio off (CFUN is not 1)."
+			echo "Foxconn ($_fl_vp): a low-power state alone does not establish an FCC lock."
 			_fl_cf=$(sed -n 's/.*+CFUN: *\([0-9]*\).*/\1/p' "$SESS" 2>/dev/null | head -1)
 			case "$_fl_cf" in
+				5)  echo "Test mode suspected. Check AT+FTM? before any repair." ;;
+				4)  echo "Flight mode. Check radio settings and W_DISABLE." ;;
 				1)  echo "CFUN=1 right now - the radio is on, so the lock is not what holds the modem back." ;;
 				'') echo "CFUN is unknown in this report - the lock state cannot be judged from here." ;;
 				*)  echo "CFUN=$_fl_cf right now - the radio is NOT on; an FCC lock is one of the possible causes." ;;
 			esac
 			echo "The app sends the unlock by itself (fcc-unlock.sh); its lines in the log:"
-			_fl_lg=$(logread 2>/dev/null | grep "5gmodem.*fcc:" | tail -5)
+			_fl_lg=$(logread 2>/dev/null | grep -F "fcc: $_fl_vp on $_fl_up " | tail -5)
 			if [ -n "$_fl_lg" ]; then
 				printf '%s\n' "$_fl_lg" | sed 's/^/  /'
 			else
@@ -1504,7 +1514,7 @@ fcclock_verdict() {
 	_fls=$(printf '%s' "$_fl" | sed -n 's/.*+GTFCCLOCKSTATE: *\([0-9]*\).*/\1/p' | head -1)
 
 	if [ -z "$_flm" ]; then
-		echo "the modem does not answer about FCC lock - this vendor has no such lock"
+		echo "FCC lock status unknown (no supported response)"
 		return
 	fi
 	if [ "$_flm" = "0" ]; then
@@ -2006,9 +2016,16 @@ report() {
 			echo "the channel belongs to ModemManager and no shared proxy is running - opening it directly would drop the connection, skipped"
 			exit 0
 		fi
-		echo "--- rf-band-info ---"; qmicli -d "$W" $MB $PX --nas-get-rf-band-info 2>&1 | head -20
-		echo "--- signal-info ---";  qmicli -d "$W" $MB $PX --nas-get-signal-info 2>&1 | head -20
-		if qmicli -d "$W" $MB $PX --uim-get-card-status 2>/dev/null | grep -qi no-atr-received; then
+		diag_qmi() {
+			if [ -n "$MB" ] && [ -n "$PX" ]; then
+				sh /usr/share/5gmodem/mbim-client.sh --qmi -p -d "$W" "$MB" "$@"
+			else
+				qmicli -d "$W" $MB $PX "$@"
+			fi
+		}
+		echo "--- rf-band-info ---"; diag_qmi --nas-get-rf-band-info 2>&1 | head -20
+		echo "--- signal-info ---";  diag_qmi --nas-get-signal-info 2>&1 | head -20
+		if diag_qmi --uim-get-card-status 2>/dev/null | grep -qi no-atr-received; then
 			echo "SIM slot reported no ATR. Check the selected slot and adapter contacts. Other slots may still work."
 		fi'
 	run 20 "HiLink modem: its own web API" sh -c '
@@ -2135,6 +2152,7 @@ report() {
 	run 10 "An address from the modem's own subnet (verdict)" modem_subnet_verdict
 	run 40 "Who holds the internet (verdict)" uplink_verdict
 	run 60 "DNS: resolving and rebind (verdict)" dns_verdict
+	run 5 "USB network interfaces: MTU and counters" usb_link_counters
 	run 40 "QMI: frame format and counters (verdict)" qmi_format_verdict
 	run 10 "uci firewall (zones)" sh -c "uci show firewall 2>/dev/null | grep -E 'zone|forwarding' | head -40"
 	run 10 "The wan zone and NAT (verdict)" fw_zone_verdict
@@ -2145,6 +2163,7 @@ report() {
 	run 10 "Uncommitted uci changes (landmines)" sh -c 'uci changes 2>/dev/null | head -40 | sed -E "s/^([^=]*(token|secret|pass|psk|hook_url|hook_header|pincode|\\.pin|\\.puk)[^=]*|[^=]*[._]key\\+?)=.*/\\1='"'"'<hidden>'"'"'/"; [ -z "$(uci changes 2>/dev/null)" ] && echo "(empty - no landmines)"'
 	run 10 "netifd crashes (verdict)" netifd_crash_verdict
 	run 10 "USB power and stability (verdict)" usb_flap_verdict
+	run 5 "MediaTek hardware NAT (verdict)" "$RES/usb-compat.sh" diagnose
 	run 10 "On the bus but unconfigured? (verdict)" usb_unconfigured_verdict
 	run 15 "Did usb_modeswitch break the composition? (verdict)" usbmode_verdict
 	run 10 "Is the modem in bootloader mode? (verdict)" fastboot_verdict

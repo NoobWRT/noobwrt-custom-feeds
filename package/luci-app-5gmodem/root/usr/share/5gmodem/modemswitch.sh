@@ -73,6 +73,7 @@ detect_at() {
 }
 
 mm_index_for_path() {
+	pidof ModemManager >/dev/null 2>&1 || return 1
 	[ -n "$1" ] || return 1
 	command -v mmcli >/dev/null 2>&1 || return 1
 	for m in $(mmcli -L 2>/dev/null | grep -oE '/Modem/[0-9]+' | grep -oE '[0-9]+$'); do
@@ -87,13 +88,6 @@ mm_index_for_path() {
 
 wdm_for_path() {
 	_reg_rec "$1" | jsonfilter -e '@.wdm[0]' 2>/dev/null
-}
-
-path_for_wdm() {
-	local d
-	d=$(readlink -f "/sys/class/usbmisc/$(basename "${1:-x}")/device" 2>/dev/null)
-	while [ -n "$d" ] && [ "$d" != "/" ] && [ ! -f "$d/idVendor" ]; do d=$(dirname "$d"); done
-	[ -f "$d/idVendor" ] && basename "$d"
 }
 
 at_for_path() {
@@ -118,7 +112,7 @@ at_for_path() {
 	fi
 	_afp_at=$(_reg_rec "$1" | jsonfilter -e '@.at_port' 2>/dev/null)
 	_afp_list=""
-	[ -n "$_afp_at" ] && [ "$_afp_at" != "$_afp_skip" ] && _afp_list="$_afp_at"
+	[ -n "$_afp_at" ] && ! tty_poll_unsafe "$_afp_at" && [ "$_afp_at" != "$_afp_skip" ] && _afp_list="$_afp_at"
 	_afp_rest=""
 	for _afp_t in $(modem_ttys "$1"); do
 		[ "$_afp_t" = "$_afp_skip" ] && continue
@@ -131,6 +125,7 @@ at_for_path() {
 		fi
 	done
 	_afp_list="$_afp_list $_afp_rest"
+	_afp_list=$(profile_at_candidates "$1" $_afp_list)
 	detect_at $_afp_list && return 0
 	for _afp_t in $(modem_ttys "$1"); do
 		tty_poll_unsafe "$_afp_t" || continue
@@ -169,9 +164,9 @@ resolve_at_gate() {
 }
 
 quiet_at_port() {
-	[ -n "$_RG_PORT" ] && [ -c "$_RG_PORT" ] && { echo "$_RG_PORT"; return 0; }
+	[ -n "$_RG_PORT" ] && [ -c "$_RG_PORT" ] && ! profile_at_blocked "$1" "$_RG_PORT" && { echo "$_RG_PORT"; return 0; }
 	_qa_pin=$(uci -q get "$CFG.$2.at_port")
-	if [ -n "$_qa_pin" ] && [ -e "$_qa_pin" ] && ! tty_poll_unsafe "$_qa_pin" && modem_ttys "$1" | grep -qxF "$_qa_pin" \
+	if [ -n "$_qa_pin" ] && [ -e "$_qa_pin" ] && ! profile_at_blocked "$1" "$_qa_pin" && ! tty_poll_unsafe "$_qa_pin" && modem_ttys "$1" | grep -qxF "$_qa_pin" \
 	   && [ "$_qa_pin" != "$(dial_port_for_path "$1")" ]; then
 		echo "$_qa_pin"; return 0
 	fi
@@ -182,6 +177,7 @@ quiet_at_port() {
 			for _qa_n in "$_qa_d"/ttyUSB* "$_qa_d"/tty/tty*; do
 				[ -e "$_qa_n" ] || continue
 				[ -c "/dev/${_qa_n##*/}" ] || continue
+				profile_at_blocked "$1" "/dev/${_qa_n##*/}" && continue
 				echo "/dev/${_qa_n##*/}"; return 0
 			done
 		done
@@ -189,7 +185,7 @@ quiet_at_port() {
 	if [ -n "$_RG_MMK" ]; then
 		_qa_p=$(printf '%s\n' "$_RG_MMK" \
 			| sed -n 's/^modem\.generic\.ports\.value\[[0-9]*\] *: *\(tty[A-Za-z]*[0-9]*\) *(at)$/\1/p' | head -1)
-		[ -n "$_qa_p" ] && [ -e "/dev/$_qa_p" ] && { echo "/dev/$_qa_p"; return 0; }
+		[ -n "$_qa_p" ] && [ -e "/dev/$_qa_p" ] && ! profile_at_blocked "$1" "/dev/$_qa_p" && { echo "/dev/$_qa_p"; return 0; }
 	fi
 	return 1
 }
@@ -224,7 +220,8 @@ _autoapn_ip4() {
 	for iface in "$1" "${1}_4"; do
 		address=$(ubus call "network.interface.$iface" status 2>/dev/null \
 			| jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
-		[ -n "$address" ] || continue
+		case "$address" in ''|0.0.0.0|169.254.*) continue ;; esac
+		[ "$iface" = "$1" ] || ! ucinet_has "$iface" || continue
 		printf '%s\n' "$address"
 		return 0
 	done
@@ -234,7 +231,7 @@ _autoapn_ip4() {
 # A USB path is shared by successive devices. Use the live MM identity, never
 # the last IMEI stored for that port. Leave new devices to normal autosetup.
 mm_hotplug() {
-	local path="$1" pid="$2" event="$3" node num elapsed=0 idx snapshot imei="" iface dev state flag
+	local path="$1" pid="$2" event="$3" node num elapsed=0 idx snapshot imei="" iface dev state
 	case "$path" in ''|*[!0-9.-]*|.*) return ;; esac
 	case "$pid" in 90d5|90d6) ;; *) return ;; esac
 	node="/sys/bus/usb/devices/$path"
@@ -262,10 +259,8 @@ mm_hotplug() {
 	[ "$(uci -q get "network.$iface.proto")" = modemmanager ] || return
 	dev=$(uci -q get "network.$iface.device")
 	mm_path_matches "$dev" "$path" || return
-	case "$(uci -q get "network.$iface.auto")" in ''|1|true|yes|on) ;; *) return ;; esac
-	for flag in disabled modem_swapped modem_stale modem_parked; do
-		case "$(uci -q get "network.$iface.$flag")" in 1|true|yes|on) return ;; esac
-	done
+	mm_auto_allowed "$iface" || return
+	[ "$(uci -q get "5gmodem.$(secname "$path").mm_exclude")" != 1 ] || return
 	state=$(ubus call "network.interface.$iface" status 2>/dev/null) || return
 	[ "$(printf '%s' "$state" | jsonfilter -e '@.proto' -e '@.up' -e '@.pending' -e '@.autostart')" = "$(printf 'modemmanager\nfalse\nfalse\ntrue')" ] || return
 	[ "$(cat "$node/devnum")" = "$num" ] || return
@@ -398,7 +393,7 @@ switch)
 	SEC=$(ensure_section "$P")
 
 	SAVED=$(uci -q get "$CFG.$SEC.at_port")
-	if [ -n "$SAVED" ] && [ -e "$SAVED" ] && ! tty_poll_unsafe "$SAVED" && modem_ttys "$P" | grep -qxF "$SAVED"; then
+	if [ -n "$SAVED" ] && [ -e "$SAVED" ] && { [ "$(uci -q get "$CFG.@5gmodem[0].auto_port")" = 0 ] || ! profile_at_blocked "$P" "$SAVED"; } && ! tty_poll_unsafe "$SAVED" && modem_ttys "$P" | grep -qxF "$SAVED"; then
 		ATP="$SAVED"
 	else
 		ATP=$(at_for_path "$P")
@@ -759,6 +754,16 @@ autoapn)
 	logger -t 5gmodem "autoapn: $IFACE -> APN $_apn (was \"${_cur:-empty}\", operator \"$_op\", $_plmn)"
 	ifdown "$IFACE" >/dev/null 2>&1
 	sleep 3
+	# BAM-DMUX waits for packet service on its own QMI port. A separate
+	# AT registration loop can race the rpmsg endpoint during SIM changes.
+	case "$_am_path:$(uci -q get "network.$IFACE.proto")" in
+		*.remoteproc:qmiraw)
+			if [ "$(soc_modem_vidpid)" = 05c6:8916 ] &&
+			   [ "$(uci -q get "network.$IFACE.modem_path")" = "$_am_path" ]; then
+				ifup "$IFACE"
+				exit $?
+			fi ;;
+	esac
 	_aa_mi=""
 	command -v mmcli >/dev/null 2>&1 && _aa_mi=$(mm_index_for_path "$_am_path" 2>/dev/null)
 	if [ -n "$_aa_mi" ]; then
@@ -922,7 +927,7 @@ resolve)
 		if [ "$_RG_QUIET" != 1 ] && [ -n "$_pin" ] && [ -e "$_pin" ] && ! tty_poll_unsafe "$_pin" && modem_ttys "$P" | grep -qxF "$_pin"; then
 			if [ "$(uci -q get "$CFG.@5gmodem[0].auto_port")" = 0 ]; then
 				A="$_pin"
-			else
+			elif ! profile_at_blocked "$P" "$_pin"; then
 				"$RES/atprobe.sh" "$_pin" >/dev/null 2>&1 && A="$_pin"
 			fi
 		fi
@@ -1257,6 +1262,7 @@ uiprofile)
 	if [ -n "${3:-}" ]; then
 		_ui_sec="m_$(printf '%s' "$3" | tr -c 'a-zA-Z0-9' '_')"
 		if [ "$(uci -q get "$CFG.$_ui_sec.vidpid")" = "$2" ]; then
+			"$RES/usb-compat.sh" profile "$3" "$2" 2>/dev/null
 			_ui_model=$(uci -q get "$CFG.$_ui_sec.model")
 			[ ! -f "/etc/5gmodem-private/panel/$_ui_sec.rejected" ] || echo web_rejected=1
 		fi

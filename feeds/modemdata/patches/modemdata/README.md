@@ -6,7 +6,8 @@ backend. This companion patch makes the same backend fix available alongside
 the frontend without installing duplicate backend-owned files from the LuCI IPK.
 
 Source: [merged NoobWRT feed PR #2](https://github.com/NoobWRT/noobwrt-custom-feeds/pull/2).
-The patch is byte-identical to that feed's `scripts/patches/modemdata-reporting.patch`.
+The patch started as a copy of that feed's `scripts/patches/modemdata-reporting.patch`; its
+context lines have since been refreshed for backend version 20261226.
 **Installing this LuCI package alone does not apply the backend patch.**
 No frontend UI or Hide-data behavior is changed by this PR.
 
@@ -25,7 +26,7 @@ No frontend UI or Hide-data behavior is changed by this PR.
 
 ## Apply to backend source before building
 
-Tested upstream backend revision: `fbdc0b6a720647642e99c6fc8db933a767c9ead0`.
+Tested upstream backend revision: `422c5b3d96c241edbf9368cab52d07fa3be5fbf2`.
 From this repository root, with an `obsy/modemdata` checkout:
 
 ```sh
@@ -60,7 +61,7 @@ nested non-root Git targets, then runs
 against the **patched backend**, not a copy of its parser logic. Requirements:
 Git, Python 3, BusyBox, `flock` and standard Linux shell utilities.
 
-The byte-identical patch was live-tested on an AW1000 / Quectel RG500Q-EA using
+The original patch (same code changes, for backend 20261017) was live-tested on an AW1000 / Quectel RG500Q-EA using
 isolated `/tmp` copies of the collector and the existing AT daemon:
 
 | Collector | Complete identity records |

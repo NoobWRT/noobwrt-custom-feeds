@@ -48,7 +48,7 @@ case "$1" in
 esac
 
 case "$1" in
-	setcelllock|setbands|setall|setmode|mmsetbands)
+	setcelllock|setcelllock5g|setbands*|setall|setmode|setmodemm|set5gmode|mmsetbands)
 		if [ "$CELL_TRIAL_OWNER" != 1 ] && [ -n "$BANDS_ACTIVE_MODEM" ] &&
 		   [ -d "/tmp/5gmodem/trial-$BANDS_ACTIVE_MODEM/running" ]; then
 			echo "Cell trial in progress"
@@ -644,6 +644,10 @@ _celllock_write() {
 			*) [ "$(getcelllock)" = off ] || return 1 ;;
 		esac
 	fi
+	# A watchdog request may refer to a lock that was since changed outside LuCI.
+	if [ -n "$_release_expected" ]; then
+		[ "$wanted" = off ] && [ "$(getcelllock)" = "$_release_expected" ] || return 1
+	fi
 	reply=$(setcelllock "$@" 2>/dev/null)
 	rc=$?
 	_bands_flush
@@ -693,6 +697,11 @@ _live_or_unsupported() {
 _ri_claim() {
 	[ -n "$_bs_am" ] || return 1
 	_ri_token="/tmp/5gmodem/reconnect.$_bs_sec"
+	_ri_gen=""
+	case "$_AVIDPID:$PROFILE_PROTO:$_sbg_how" in
+		0e8d712[67]:fibocom:mode)
+			read -r _ri_gen 2>/dev/null < "/sys/bus/usb/devices/$_bs_am/devnum" || return 1 ;;
+	esac
 	read -r _ri_owner _ < /proc/self/stat
 	printf '%s\n' "$_ri_owner" > "$_ri_token" || return 1
 	_ri_if=$(uci -q get "5gmodem.$_bs_sec.network")
@@ -707,6 +716,11 @@ _ri_current() {
 
 _ri_bound() {
 	local path
+	if [ -n "$_ri_gen" ]; then
+		[ "$(cat "/sys/bus/usb/devices/$_bs_am/devnum")" = "$_ri_gen" ] &&
+			[ "$(tty_usbpath "$_DEVICE")" = "$_bs_am" ] &&
+			[ "$(uci -q get "network.$_ri_if.proto")" = fibocom ] || return 1
+	fi
 	[ "$(uci -q get "5gmodem.$_bs_sec.network")" = "$_ri_if" ] || return 1
 	path=$(uci -q get "network.$_ri_if.modem_path")
 	[ -z "$path" ] || [ "$path" = "$_bs_am" ]
@@ -749,6 +763,11 @@ _ri_cycle() (
 	# back. Never leave it down when another request arrives during the pause.
 	flock -n 6 || return 0
 	_ri_bound && _ri_current || return 0
+	if [ -n "$_ri_gen" ]; then
+		# Keep sessionwatch from starting a parallel repair during verification.
+		read -r now _ < /proc/uptime
+		printf '%s\n' "${now%%.*}" > "/tmp/5gmodem/sw_last_$_ri_if"
+	fi
 	ubus call "network.interface.$_ri_if" down >/dev/null 2>&1
 	sleep 3
 	_ri_bound || return 0
@@ -756,8 +775,80 @@ _ri_cycle() (
 	ubus call "network.interface.$_ri_if" up >/dev/null 2>&1 || ifup "$_ri_if" >/dev/null 2>&1
 )
 
+# CGACT can be empty on a working FM350. Only a persistent mismatch
+# between CID 1 and this specific netdev warrants one extra reconnect.
+_ri_fm_status() {
+	local st
+	_ri_current && _ri_bound && [ ! -e /tmp/5gmodem/standby ] &&
+		[ ! -e "/tmp/5gmodem/simwait/$_ri_if" ] &&
+		[ "$(uci -q get "network.$_ri_if.auto")" != 0 ] &&
+		[ "$(uci -q get "network.$_ri_if.disabled")" != 1 ] &&
+		[ -z "$(uci -q changes network)" ] || return 1
+	st=$(ifstatus "$_ri_if") || return 1
+	[ "$(printf '%s' "$st" | jsonfilter -e '@.proto' -e '@.autostart')" = "fibocom
+true" ] || return 1
+	[ "$(printf '%s' "$st" | jsonfilter -e '@.pending')" != true ] || return 2
+	[ "$(printf '%s' "$st" | jsonfilter -e '@.up')" = true ] || return 1
+	dev=$(printf '%s' "$st" | jsonfilter -e '@.l3_device')
+	case "$dev" in ''|*[!0-9A-Za-z._-]*) return 1 ;; esac
+	case "$(readlink -f "/sys/class/net/$dev/device")" in
+		*/"$_bs_am"/"$_bs_am":*) ;; *) return 1 ;;
+	esac
+	ip=$(printf '%s' "$st" | jsonfilter -e '@["ipv4-address"][0].address')
+	[ -n "$ip" ] || return 2
+}
+
+_ri_fm_check() {
+	local dev ip n=0 previous="" retried="" addr host targets sample tries tcp
+	targets=$(uci -q get 5gmodem.health.targets)
+	while [ "$n" -lt 8 ]; do
+		n=$((n + 1))
+		sleep 5
+		_ri_fm_status || { [ "$?" = 2 ] || return 0; previous=""; continue; }
+		tries=0
+		for host in ${targets:-77.88.8.8 1.1.1.1}; do
+			case "$host" in ''|*[!0-9.]*) continue ;; esac
+			tries=$((tries + 1))
+			[ "$tries" -le 2 ] || break
+			if ping -I "$dev" -c 1 -W 2 "$host" >/dev/null 2>&1; then
+				logger -t 5gmodem "bands: $_ri_if ping confirmed after mode change"
+				return 0
+			fi
+			# As in health.sh, accept a TCP handshake even if TLS fails.
+			command -v curl >/dev/null || continue
+			tcp=$(curl -q -4 -s -m 3 --noproxy '*' --interface "if!$dev" -o /dev/null -w '%{time_connect}' "https://$host/" 2>/dev/null)
+			case "$tcp" in ''|0|0.000000) continue ;; esac
+			logger -t 5gmodem "bands: $_ri_if TCP confirmed after mode change"
+			return 0
+		done
+		[ "$tries" -gt 0 ] || return 0
+		_ri_current && _ri_bound || return 0
+		addr=$(at_query "$_DEVICE" 'AT+CGPADDR=1' 5 nowait 2>/dev/null |
+			tr -d '" \r' | sed -n 's/^+CGPADDR:1,\([0-9.]*\)\(,.*\)\{0,1\}$/\1/p' | head -1)
+		printf '%s\n' "$addr" | grep -Eq '^[0-9]{1,3}([.][0-9]{1,3}){3}$' || { previous=""; continue; }
+		[ "$addr" != "$ip" ] || { previous=""; continue; }
+		sample="$dev/$ip/$addr"
+		if [ "$sample" = "$previous" ] && [ -z "$retried" ]; then
+			_ri_fm_status && [ "$sample" = "$dev/$ip/$addr" ] || return 0
+			# A stale IPv4 address does not justify taking down IPv6.
+			if ip -6 addr show dev "$dev" scope global 2>/dev/null |
+				grep 'inet6 .*scope global' | grep -qvE 'tentative|dadfailed'; then
+				logger -t 5gmodem "bands: $_ri_if IPv4 mismatch, preserving IPv6"
+				return 0
+			fi
+			logger -t 5gmodem "bands: $_ri_if still has a stale address, retrying once"
+			_ri_cycle 6>"/tmp/5gmodem/reconnect.$_bs_sec.lock"
+			retried=1
+			previous=""
+		else
+			previous="$sample"
+		fi
+	done
+	logger -t 5gmodem "bands: $_ri_if traffic unconfirmed after mode change"
+}
+
 _reconnect_iface() {
-	[ -n "$_ri_token" ] || _ri_claim
+	[ -n "$_ri_token" ] || _ri_claim || return 0
 	[ -z "$_AT_LOCK_HELD" ] || at_unlock
 	[ -n "$_ri_if" ] && _ri_current || return 0
 	_ri_checks=${1:-$(_ri_domains "$_ri_mode")}
@@ -765,6 +856,7 @@ _reconnect_iface() {
 	_ri_t0=$(cut -d. -f1 /proc/uptime 2>/dev/null)
 	case "$_ri_t0" in ''|*[!0-9]*) _ri_t0=0 ;; esac
 	while [ "$_ri_n" -lt 40 ]; do
+		[ -z "$_ri_gen" ] || _ri_bound || return 0
 		_ri_registered && break
 		_ri_current || return 0
 		sleep 2
@@ -775,6 +867,7 @@ _reconnect_iface() {
 	done
 	# targeted down+up instead of ifup: see docs/subsystems/bands.md#reconnect-after-a-radio-cycle
 	_ri_cycle 6>"/tmp/5gmodem/reconnect.$_bs_sec.lock"
+	[ -z "$_ri_gen" ] || _ri_fm_check
 	if [ "$_ri_n" -gt 0 ] && [ "$1" = CEREG ] && _ri_current; then
 		AT_QUERY_RAW=1 at_query "$_DEVICE" AT 3 2 2>/dev/null | grep -qw OK ||
 			logger -t 5gmodem "cell-lock: no AT response after locking, check the modem if it does not recover"
@@ -883,7 +976,10 @@ _bands_qmi_mode() {
 	fi
 	if [ "$_qm_old" = "$_qm_modes" ]; then
 		ubus call "network.interface.$_qm_if" down >/dev/null 2>&1 &&
-			ubus call "network.interface.$_qm_if" up >/dev/null 2>&1 || return 1
+			ubus call "network.interface.$_qm_if" up >/dev/null 2>&1 || {
+				echo "Failed to restart QMI interface; mode saved, retry applying it"
+				return 1
+			}
 	fi
 	return 0
 }
@@ -1366,6 +1462,7 @@ if [ -n "$_bs_at" ] && ! at_lock "$_bs_at" "$_bs_lock_wait" && [ "$(uci -q get "
 		mgmtinfo|getsupportedmodes|applyresult) : ;;
 		restorebands)
 			case "$2" in prepare-fm350|retry-fm350) exit 4 ;; esac
+			profile_at_blocked "$_bs_am" "$_bs_at" && exit 4
 			at_lock "$_bs_at" 45 || logger -t 5gmodem "bands: port $_bs_at still busy, restoring bands without the queue" ;;
 		json)
 			_bs_cf="/tmp/5gmodem/bands_$_bs_am"
@@ -1844,6 +1941,18 @@ if [ "$_BAND_VIA" = "mmcli" ]; then
 	[ -n "$_IFACE" ] || _IFACE=$(_global_opt network)
 	_bs_ipr=$(uci -q get "network.$_IFACE.proto" 2>/dev/null)
 	_BAND_NO_TAKEOVER=""
+	if [ -n "$_MM8916_PATH" ] && [ -z "$_MMIDX" ]; then
+		# Direct QMI supports mode changes, never band-mask writes or
+		# temporary MM takeover. Reject stale pages before persisting masks.
+		_BAND_NO_TAKEOVER=1
+		case "$1" in
+			setbands*) echo "Band selection is read-only."; exit 1 ;;
+			setall)
+				if [ -n "$_SA_LTE$_SA_3G$_SA_2G$_SA_NSA$_SA_SA" ]; then
+					echo "Band selection is read-only."; exit 1
+				fi ;;
+		esac
+	fi
 	if [ "$_bs_ipr" = "mbimp" ]; then
 		_BAND_NO_TAKEOVER=1
 		_BANDS_APPLY_LIVE=1
@@ -1869,7 +1978,8 @@ fi
 
 if [ "$1" = "celllockrelease" ]; then
 	_clg_sec="m_$(active_modem | sed 's/[^A-Za-z0-9]/_/g')"
-	case "$(uci -q get "5gmodem.$_clg_sec.celllock")" in
+	_clg_saved=$(uci -q get "5gmodem.$_clg_sec.celllock")
+	case "$_clg_saved" in
 		arfcn\ *|cell\ *) : ;;
 		*) echo "not remembered"; exit 0 ;;
 	esac
@@ -1877,7 +1987,9 @@ if [ "$1" = "celllockrelease" ]; then
 	[ -n "$_PROFILE_LOADED" ] || { echo "Unsupported"; exit 0; }
 	if [ "$_CELLLOCK_EARFCN_ONLY" = 1 ]; then
 		# The watchdog must not erase a later, manually changed preference.
-		_dw_guard=$(uci -q get "5gmodem.$_clg_sec.celllock")
+		_dw_guard=$_clg_saved
+	elif [ "$_CELLLOCK_READBACK" = 1 ]; then
+		_release_expected=$_clg_saved
 	fi
 	set -- setcelllock off
 fi
@@ -1912,6 +2024,7 @@ if [ "$_BAND_IDENTIFY_FIRST" = 1 ] && [ "$_PORT_OK" = 1 ]; then
 fi
 
 _needs_mm_takeover() {
+	command -v ModemManager >/dev/null 2>&1 || return 1
 	[ "$(uci -q get 5gmodem.@5gmodem[0].band_takeover 2>/dev/null)" != "0" ] || return 1
 	[ "$_BAND_NO_TAKEOVER" = "1" ] && return 1
 	[ "$_BAND_VIA" = "mmcli" ] && [ "$_BAND_READONLY" = "1" ]
@@ -2248,6 +2361,7 @@ case $1 in
 			esac
 			if [ "$_so_rc" != 0 ] &&
 			   ! { [ "$1" = lte ] && [ "$_LTE_VERIFIED_WRITE" = 1 ]; } &&
+			   ! { [ "$1" = mode ] && [ "$_QMI8916_OK" = 1 ]; } &&
 			   _sa_same "$1" "$3"; then
 				_SA_OKJ="${_SA_OKJ}${_SA_OKJ:+,}\"$1\""
 				return 1
@@ -2407,6 +2521,9 @@ case $1 in
 		if [ "$_CELLLOCK_WRITEONLY" != 1 ] && [ "$_PORT_OK" = 1 ] && [ -n "$MM_AT_PORT" ]; then
 			_mi_state=$(_celllock_effective)
 			case "$_mi_state" in
+				multi\ *\ readonly|unknown\ readonly)
+					printf '%s\n' "$_mi_state" | grep -Eq '^(unknown|multi( [0-9]+ [0-9]+){2,32}) readonly$' &&
+						_mi_lock=$(printf '"celllock":"%s",' "$_mi_state") ;;
 				off|arfcn\ *|cell\ *)
 					printf '%s\n' "$_mi_state" | grep -Eq '^(off|arfcn [0-9]+|cell [0-9]+ [0-9]+)( remembered)?$' || _mi_state=Unsupported
 					_mi_only=1
@@ -2611,11 +2728,14 @@ case $1 in
 		getmode
 		;;
 	"setmode")
-		[ -n "$2" ] && _bands_set_bg mode setmode "$2"
+		if [ -n "$2" ]; then _bands_set_bg mode setmode "$2" || exit $?; fi
 		;;
 	"setmodelive")
 		[ -n "$2" ] || { echo "no mode"; exit 2; }
-		setmode "$2" >/dev/null 2>&1
+		if ! setmode "$2" >/dev/null 2>&1 && [ "$_QMI8916_OK" = 1 ]; then
+			_bands_flush
+			echo "fail"; exit 1
+		fi
 		_bands_flush
 		_smv=0
 		while [ "$_smv" -lt 3 ]; do
@@ -2722,7 +2842,12 @@ case $1 in
 			[ -n "$_MM_AT_STATIC$_NOAT_STATIC" ] || json_add_int nolive 1
 		fi
 		if [ "$_BAND_READONLY" = "1" ]; then
-			if _needs_mm_takeover; then json_add_int takeover 1; else json_add_int readonly 1; fi
+			if _needs_mm_takeover; then
+				json_add_int takeover 1
+			else
+				json_add_int readonly 1
+				[ "$_BAND_MODE_WRITABLE" = "1" ] && json_add_int mode_writable 1
+			fi
 		fi
 		[ -n "$_MM_AT_STATIC" ] && json_add_int mm_at_static 1
 		[ -n "$_NOAT_STATIC" ] && json_add_int noat_static 1

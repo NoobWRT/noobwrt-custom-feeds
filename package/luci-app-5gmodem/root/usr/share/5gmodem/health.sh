@@ -48,7 +48,7 @@ fw_zone_check() {
 wan_nets() {
 	if [ -z "$_WANNETS_DONE" ]; then
 		_WANNETS_DONE=1
-		_WANNETS=$(uplink_nets)
+		_WANNETS=$(uplink_nets "$_HDUMP")
 	fi
 	printf '%s\n' "$_WANNETS"
 }
@@ -57,27 +57,12 @@ _ev() {
 	logger -t 5gmodem "watchdog: $1"
 	mkdir -p "$HDIR"
 	printf '%s %s\n' "$(date '+%H:%M')" "$1" > "$HDIR/.last_event"
+	return 0
 }
 
 sec_for_iface_h() {
-	_sfs_first=""; _sfs_live=""; _sfs_imei=""
-	_sfs_want=$(uci -q get "network.$1.modem_imei")
-	for _sfs in $(uci show "$CFG" 2>/dev/null | sed -n "s/^5gmodem\.\([^.]*\)=modem\$/\1/p"); do
-		[ "$(uci -q get "$CFG.$_sfs.network")" = "$1" ] || continue
-		_sfs_p=$(uci -q get "$CFG.$_sfs.path")
-		[ -n "$_sfs_p" ] || continue
-		[ -n "$_sfs_first" ] || _sfs_first="$_sfs"
-		usb_path_present "$_sfs_p" || continue
-		[ -n "$_sfs_live" ] || _sfs_live="$_sfs"
-		if [ -n "$_sfs_want" ] && [ "$(uci -q get "$CFG.$_sfs.imei")" = "$_sfs_want" ]; then
-			_sfs_imei="$_sfs"
-			break
-		fi
-	done
-	_sfs="${_sfs_imei:-${_sfs_live:-$_sfs_first}}"
-	[ -n "$_sfs" ] || return 1
-	printf '%s\n' "$_sfs"
-	return 0
+	uci5g_snapshot
+	uplink_modem_owner "$1" "$(uplink_modem_map)"
 }
 
 _WLDUMP=""; _WLDUMP_DONE=""
@@ -97,42 +82,117 @@ wifi_secs_for() {
 	printf '%s\n' "$_WLDUMP" | sed -n "s/^wireless\.\([^.]*\)\.network='\?$1'\?\$/\1/p"
 }
 
-wifi_sta_count() {
-	_wc_n=0
-	for _wc_s in $(wifi_secs_for "$1"); do
-		[ "$(uci -q get "wireless.$_wc_s.disabled")" = "1" ] && continue
-		[ "$(uci -q get "wireless.$_wc_s.mode")" = "sta" ] || continue
-		_wc_n=$((_wc_n + 1))
+# Pick a usable STA and its own radio together. Return 1 for an administrative
+# stop, 2 for a transition or an unavailable snapshot (defer without charging).
+wifi_target() {
+	local net="$1" dump auto dev status sec radio prefix name pending="" live=""
+	_w_count=0 _w_radio="" _w_sta="" _w_section=""
+	dump="$2"
+	[ -n "$dump" ] || dump=$(ubus call network.interface dump 2>/dev/null) || return 2
+	[ -n "$dump" ] || return 2
+	prefix="@.interface[@.interface=\"$net\"]"
+	auto=$(printf '%s' "$dump" | jsonfilter -e "$prefix.autostart" 2>/dev/null)
+	[ "$auto" != false ] || return 1
+	[ "$(uci -q get "network.$net.disabled")" != 1 ] || return 1
+	# auto=0 also allows a deliberate runtime start.
+	if [ -z "$auto" ] && [ "$(uci -q get "network.$net.auto")" = 0 ]; then
+		[ "$(printf '%s' "$dump" | jsonfilter -e "$prefix.up" 2>/dev/null)" = true ] || return 1
+	fi
+	[ "$(printf '%s' "$dump" | jsonfilter -e "$prefix.pending" 2>/dev/null)" != true ] || return 2
+	dev=$(printf '%s' "$dump" | jsonfilter -e "$prefix.device" 2>/dev/null | head -1)
+	status=$(ubus call network.wireless status 2>/dev/null) || return 2
+	[ -n "$status" ] || return 2
+	_w_status="$status"
+	for sec in $(wifi_secs_for "$net"); do
+		[ "$(uci -q get "wireless.$sec.mode")" = sta ] || continue
+		[ "$(uci -q get "wireless.$sec.disabled")" != 1 ] || continue
+		radio=$(uci -q get "wireless.$sec.device")
+		case "$radio" in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+		[ "$(uci -q get "wireless.$radio.disabled")" != 1 ] || continue
+		prefix="@['$radio']"
+		[ "$(printf '%s' "$status" | jsonfilter -e "$prefix.autostart" 2>/dev/null)" != false ] || continue
+		[ "$(printf '%s' "$status" | jsonfilter -e "$prefix.disabled" 2>/dev/null)" != true ] || continue
+		if [ "$(printf '%s' "$status" | jsonfilter -e "$prefix.pending" 2>/dev/null)" = true ]; then
+			pending=1
+			continue
+		fi
+		# Never send supplicant commands to a bridge, an AP or a stale device.
+		name=$(printf '%s' "$status" | jsonfilter -e "$prefix.interfaces[@.section=\"$sec\"].ifname" 2>/dev/null | head -1)
+		_w_count=$((_w_count + 1))
+		if [ -n "$name" ] && [ "$name" = "$dev" ]; then live=1
+		elif [ -n "$_w_radio" ]; then continue
+		fi
+		_w_radio=$radio _w_section=$sec _w_sta=$name
 	done
-	printf '%s\n' "$_wc_n"
+	[ -z "$pending" ] || return 2
+	[ "$_w_count" -gt 0 ] || return 1
+	[ -n "$live" ] || [ "$_w_count" = 1 ] || _w_sta=""
+	return 0
 }
 
-_WLST=""; _WLST_DONE=""
-wifi_radio_for() {
-	is_wifi_iface "$1" || return 1
-	_wr_dev=$(printf '%s' "$_HDUMP" | jsonfilter \
-		-e "@.interface[@.interface=\"$1\"].device" 2>/dev/null | head -1)
-	if [ -n "$_wr_dev" ]; then
-		if [ -z "$_WLST_DONE" ]; then
-			_WLST_DONE=1
-			_WLST=$(ubus call network.wireless status 2>/dev/null)
-		fi
-		for _wr_r in $(printf '%s\n' "$_WLDUMP" | sed -n "s/^wireless\.\([^.]*\)=wifi-device\$/\1/p"); do
-			printf '%s' "$_WLST" | jsonfilter -e "@['$_wr_r'].interfaces[*].ifname" 2>/dev/null \
-				| grep -qx "$_wr_dev" && { printf '%s\n' "$_wr_r"; return 0; }
-		done
-	fi
-	for _wr_s in $(wifi_secs_for "$1"); do
-		[ "$(uci -q get "wireless.$_wr_s.disabled")" = "1" ] && continue
-		_wr_d=$(printf '%s\n' "$_WLDUMP" | sed -n "s/^wireless\.$_wr_s\.device='\?\([^']*\)'\?\$/\1/p" | head -1)
-		[ -n "$_wr_d" ] && { printf '%s\n' "$_wr_d"; return 0; }
+wifi_reload_allowed() {
+	# A global reload can also revive another station's manually stopped radio.
+	[ "$_w_count" = 1 ] || return 1
+	local r
+	for r in $(printf '%s\n' "$_WLDUMP" | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
+		[ "$(uci -q get "wireless.$r.disabled")" != 1 ] || return 1
 	done
-	return 1
+	printf '%s' "$_w_status" | jsonfilter -e '@.*.autostart' 2>/dev/null | grep -qx false && return 1
+	printf '%s' "$_w_status" | jsonfilter -e '@.*.disabled' -e '@.*.pending' 2>/dev/null | grep -qx true && return 1
+	return 0
+}
+
+wifi_recheck() {
+	local radio="$_w_radio" sec="$_w_section" sta="$_w_sta" rc
+	standby_active && return 1
+	_WLDUMP_DONE=""
+	is_wifi_iface "$1" || return 1
+	wifi_target "$1" || {
+		rc=$?
+		[ "$rc" != 1 ] || rm -f "$HDIR/$1.heal"
+		return 1
+	}
+	[ "$radio" = "$_w_radio" ] && [ "$sec" = "$_w_section" ] || return 1
+	[ "$2" != station ] || [ "$sta" = "$_w_sta" ]
+}
+
+wifi_recover() {
+	local net="$1" step="$2" next="$3" now="$4" count="$5" attempt="$6" device
+	wifi_recheck "$net" "$step" || return 0
+	if [ "$step" = reload ] && ! wifi_reload_allowed; then step=radio; next=3; fi
+	# Charge only after the worker confirms eligibility using fresh snapshots.
+	printf '%s %s %s\n' "$next" "$now" "$count" > "$HDIR/$net.heal"
+	_ev "healing $net: Wi-Fi $step on $_w_radio ($attempt)"
+	[ "$count" -lt "$HEAL_MAX" ] || _ev "healing $net: attempts exhausted - manual intervention needed"
+	case "$step" in
+		reconnect)
+			# Queue up immediately while netifd tears down. A delayed iface_up
+			# would do another down/up and could undo a later manual stop.
+			ubus call "network.interface.$net" down && ubus call "network.interface.$net" up
+			return ;;
+		station)
+			ubus call "wpa_supplicant.$_w_sta" control '{"command":"REASSOCIATE"}' || {
+				wifi_recheck "$net" station || return 0
+				iw dev "$_w_sta" disconnect
+			}
+			sleep 6 ;;
+		radio)
+			device="{\"device\":\"$_w_radio\"}"
+			# Our own down sets autostart=false. Pair it with up without a
+			# sleep or an intervening status probe. netifd queues the restart.
+			ubus call network.wireless down "$device" && ubus call network.wireless up "$device"
+			sleep 3 ;;
+		reload)
+			ubus call network reload
+			sleep 3 ;;
+	esac
+	wifi_recheck "$net" && ubus call "network.interface.$net" up
 }
 
 iface_dev() {
 	local key dev
 	for key in "$1" "${1}_4" "${1}_6"; do
+		[ "$key" = "$1" ] || ! ucinet_has "$key" || continue
 		dev=$(printf '%s' "$_HDUMP" | jsonfilter -e "@.interface[@.interface=\"$key\"].l3_device" 2>/dev/null | head -1)
 		[ -z "$dev" ] || { printf '%s' "$dev"; return 0; }
 	done
@@ -192,7 +252,7 @@ probe_restricted() {
 		case "$_pr_t" in *[!0-9.]*) continue ;; esac
 		_pr_n=$((_pr_n + 1))
 		(
-			_pr_c=$(curl -s -m 3 --interface "if!$1" -o /dev/null -w '%{time_connect}' "https://$_pr_t/" 2>/dev/null)
+			_pr_c=$(curl -q -4 -s -m 3 --noproxy '*' --interface "if!$1" -o /dev/null -w '%{time_connect}' "https://$_pr_t/" 2>/dev/null)
 			case "$_pr_c" in ''|0|0.000000) ;; *) printf '%s\n' "$_pr_c" > "$HDIR/.rp.$$.$_pr_n" ;; esac
 		) </dev/null >/dev/null 2>&1 9>&- &
 		_pr_pids="$_pr_pids $!"
@@ -243,6 +303,7 @@ judge() {
 	_j_new="$_j_st"
 	if [ "$_j_ok" = 1 ]; then
 		[ ! -f "$HDIR/.silent_$_j_if" ] || rm -f "$HDIR/.silent_$_j_if"
+		[ ! -f "$HDIR/.recovery_$_j_if" ] || rm -f "$HDIR/.recovery_$_j_if"
 		_j_f=0; _j_o=$((_j_o + 1)); _j_lms="$_j_ms"
 		case "$_j_st" in unknown|gone) _j_new=up ;; esac
 		[ "$_j_st" = down ] && [ "$_j_o" -ge "$H_OKN" ] && _j_new=up
@@ -260,7 +321,7 @@ judge() {
 			[ -f "$HDIR/$_j_if.heal" ] && read -r _ _j_hl _ < "$HDIR/$_j_if.heal"
 			case "$_j_hl" in ''|*[!0-9]*) _j_hl=0 ;; esac
 			[ $(( $(uptime_s) - _j_hl )) -ge 900 ] && rm -f "$HDIR/$_j_if.heal"
-			rm -f "$HDIR/$_j_if.nosim" "$HDIR/$_j_if.nodata" \
+			rm -f "$HDIR/$_j_if.nosim" \
 				"$HDIR/$_j_if.mmoff" "$HDIR/$_j_if.on2g" "$HDIR/$_j_if.srch" "$HDIR/$_j_if.radio" "$HDIR/$_j_if.mmbusy" "$HDIR/$_j_if.noproto"
 			if [ "$H_FB" = "demote" ] && [ -n "$_j_wasdown" ]; then
 				: > "$HDIR/$_j_if.demoted"
@@ -271,6 +332,10 @@ judge() {
 		else
 			_ev "link $_j_if went down (missed $_j_f/$H_FAILN pings)"
 		fi
+	fi
+	# A fresh route after our own reconnect is not sustained recovery.
+	if [ "$_j_o" -ge "${H_OKN:-5}" ] && { [ -f "$HDIR/$_j_if.nodata" ] || [ -f "$HDIR/.hard_$_j_if" ]; }; then
+		rm -f "$HDIR/$_j_if.nodata" "$HDIR/.hard_$_j_if"
 	fi
 	if [ "$_j_new" = up ] && [ "$_j_st" = up ] && [ -f "$HDIR/$_j_if.heal" ]; then
 		_j_hl=0
@@ -285,8 +350,10 @@ judge() {
 round() {
 	mkdir -p "$HDIR"
 	ucinet_snapshot
+	# A failed netifd snapshot is not evidence that every link disappeared.
+	_HDUMP=$(ubus call network.interface dump 2>/dev/null) || return 1
+	[ -n "$(printf '%s' "$_HDUMP" | jsonfilter -e '@.interface[0].interface' 2>/dev/null)" ] || return 1
 	uptime_s > "$HDIR/.t"
-	_HDUMP=$(ubus call network.interface dump 2>/dev/null)
 	# fill the cache in this shell: $(wan_nets) runs in a subshell and loses it,
 	# so the probe loop and the ghost cleanup below each re-ran the route scan
 	wan_nets >/dev/null
@@ -329,10 +396,11 @@ round() {
 		_r_bn="${_r_f##*/}"
 		case "$_r_zone" in
 			*" $_r_bn "*) ;;
-			*) rm -f "$HDIR/.dns_$_r_bn" "$_r_f" "$_r_f.heal" "$_r_f.demoted" "$_r_f.radio" "$_r_f.nosim" \
+			*) rm -f "$HDIR/.recovery_$_r_bn" "$HDIR/.hard_$_r_bn" "$HDIR/.dns_$_r_bn" "$_r_f" "$_r_f.heal" "$_r_f.demoted" "$_r_f.radio" "$_r_f.nosim" \
 				"$_r_f.nodata" "$_r_f.mmoff" "$_r_f.on2g" "$_r_f.srch" "$_r_f.mmbusy" "$_r_f.noproto" ;;
 		esac
 	done
+	return 0
 }
 
 # Separate from reachability: no result here can mark a link down or start healing.
@@ -389,6 +457,10 @@ _access_update() {
 	if [ "$sample" = unknown ] || [ "$sample" = "$status" ]; then
 		pending=-
 	elif [ "$sample" = "$pending" ]; then
+		case "$status:$sample" in
+			*:limited) echo limited > "$HDIR/.transition_$1" ;;
+			limited:full) echo full > "$HDIR/.transition_$1" ;;
+		esac
 		status=$sample; pending=-
 	else
 		pending=$sample
@@ -426,6 +498,17 @@ access_round() {
 		pids="$pids $!"
 	done
 	[ -z "$pids" ] || wait $pids
+	# Serialize the journal after the parallel checks have finished.
+	for name in $names; do
+		file="$HDIR/.transition_$name"
+		[ -s "$file" ] || continue
+		read -r state < "$file"
+		rm -f "$file"
+		case "$state" in
+			limited) _ev "link $name: only whitelisted services answer" ;;
+			full) _ev "link $name: full internet is back" ;;
+		esac
+	done
 }
 
 PEN=1000
@@ -445,17 +528,18 @@ _move_defaults() {
 		if [ "$_fam" = "-4" ]; then
 			_mt_l="$(ucinet_get "$3" ip4table)"
 		else
-			_mt_l="$(ucinet_get "$3" ip6table) $(ucinet_get "${3}6" ip6table) $(ucinet_get "${3}_6" ip6table)"
+			_mt_l="$(ucinet_get "$3" ip6table) $(ucinet_get "${3}6" ip6table)"
 		fi
 		_mt_seen=""
 		for _mt in "" $_mt_l; do
 			case " $_mt_seen " in *" ${_mt:-main} "*) continue ;; esac
 			_mt_seen="$_mt_seen ${_mt:-main}"
 			_mt_a=""; [ -n "$_mt" ] && _mt_a="table $_mt"
-			ip "$_fam" route show default $_mt_a 2>/dev/null \
-				| grep -v '^default from ' \
-				| grep -E " dev $1( |$)" | while read -r _ln; do
-				_cm=$(printf '%s' "$_ln" | sed -n 's/.*metric \([0-9]*\).*/\1/p'); _cm="${_cm:-0}"
+			ip "$_fam" route show default $_mt_a 2>/dev/null | while read -r _ln; do
+				case "$_ln" in "default from "*) continue ;; "default "*) ;; *) continue ;; esac
+				case "$_ln " in *" dev $1 "*) ;; *) continue ;; esac
+				_cm=0
+				case "$_ln" in *" metric "*) _cm=${_ln##* metric }; _cm=${_cm%% *} ;; esac
 				[ "$_cm" = "$2" ] && continue
 				_gw=$(printf '%s' "$_ln" | sed -n 's/.*via \([^ ]*\).*/\1/p')
 				route_add_default "$_fam" "$1" "$2" "$_gw" "$_mt_a" || continue
@@ -468,6 +552,7 @@ _move_defaults() {
 
 _nd_gw() {
 	for _ng_n in "$1" "${1}$3"; do
+		[ "$_ng_n" = "$1" ] || ! ucinet_has "$_ng_n" || continue
 		_ng_v=$(printf '%s' "$_HDUMP" | jsonfilter \
 			-e "@.interface[@.interface=\"$_ng_n\"].route[@.target=\"$2\"].nexthop" 2>/dev/null | head -1)
 		[ -n "$_ng_v" ] && { printf '%s' "$_ng_v"; return 0; }
@@ -476,16 +561,14 @@ _nd_gw() {
 }
 
 _rt6_args() {
-	for _r6 in "$(ucinet_get "$1" ip6table)" \
-			"$(ucinet_get "${1}6" ip6table)" \
-			"$(ucinet_get "${1}_6" ip6table)"; do
+	for _r6 in "$(ucinet_get "$1" ip6table)" "$(ucinet_get "${1}6" ip6table)"; do
 		[ -n "$_r6" ] && { printf 'table %s' "$_r6"; return 0; }
 	done
 }
 
 _ensure_defaults() {
 	_ed_a=$(_rt4_args "$3")
-	if ! ip -4 route show default $_ed_a 2>/dev/null | grep -qE " dev $1( |$)" \
+	if ! ip -4 route show default $_ed_a 2>/dev/null | awk -v d="$1" 'index($0 " ", " dev " d " ") {ok=1} END {exit !ok}' \
 	   && ip -4 addr show dev "$1" 2>/dev/null | grep -q ' inet '; then
 		if _ed_gw=$(_nd_gw "$3" "0.0.0.0" _4); then
 			[ "$_ed_gw" = "0.0.0.0" ] && _ed_gw=""
@@ -494,7 +577,7 @@ _ensure_defaults() {
 		fi
 	fi
 	_ed_a6=$(_rt6_args "$3")
-	if ! ip -6 route show default $_ed_a6 2>/dev/null | grep -qE " dev $1( |$)" \
+	if ! ip -6 route show default $_ed_a6 2>/dev/null | awk -v d="$1" 'index($0 " ", " dev " d " ") {ok=1} END {exit !ok}' \
 	   && ip -6 addr show dev "$1" scope global 2>/dev/null | grep -q ' inet6 '; then
 		if _ed_gw6=$(_nd_gw "$3" "::" _6); then
 			[ "$_ed_gw6" = "::" ] && _ed_gw6=""
@@ -509,23 +592,37 @@ _dns_demote() {
 	[ -n "$1" ] || return 0
 	[ -f "$_dd_f" ] || return 0
 	_dd_out="$_dd_f.5gmodem"
-	awk -v dead=" $1 " '
+	# Only netifd-created children share the parent policy. A configured
+	# network named e.g. wan_4 owns its resolvers independently.
+	local owners="$1" owner child removed
+	for owner in $1; do
+		for child in "${owner}_4" "${owner}_6"; do
+			ucinet_has "$child" || owners="$owners $child"
+		done
+	done
+	awk -v dead=" $owners " '
 		/^# Interface / {
 			ifc = $3
-			sub(/_[46]$/, "", ifc)
 			skip = (index(dead, " " ifc " ") > 0)
 			if (skip) next
 		}
 		skip && /^nameserver /  { next }
-		skip && /^# Interface / { }
 		{ print }
 	' "$_dd_f" > "$_dd_out" 2>/dev/null || { rm -f "$_dd_out"; return 0; }
 	if ! grep -q '^nameserver ' "$_dd_out" 2>/dev/null; then
 		rm -f "$_dd_out"; return 0
 	fi
 	if cmp -s "$_dd_out" "$_dd_f"; then rm -f "$_dd_out"; return 0; fi
+	removed=" $(awk -v dead=" $owners " '/^# Interface / && index(dead," " $3 " ") {printf "%s ",$3}' "$_dd_f")"
 	if ! cat "$_dd_out" > "$_dd_f" 2>/dev/null; then rm -f "$_dd_out"; return 1; fi
-	for _dd_name in $1; do : > "$HDIR/.dns_$_dd_name"; done
+	for owner in $1; do
+		for child in "$owner" "${owner}_4" "${owner}_6"; do
+			case "$removed" in *" $child "*) ;; *) continue ;; esac
+			[ "$child" = "$owner" ] || ! ucinet_has "$child" || continue
+			grep -qxF "$child" "$HDIR/.dns_$owner" 2>/dev/null ||
+				printf '%s\n' "$child" >> "$HDIR/.dns_$owner"
+		done
+	done
 	rm -f "$_dd_out"
 	killall -HUP dnsmasq 2>/dev/null
 	_ev "dropped DNS servers of the dead link(s):$1 - the resolver list follows the traffic now"
@@ -534,16 +631,23 @@ _dns_demote() {
 _dns_restore() {
 	_dr_f=/tmp/resolv.conf.d/resolv.conf.auto
 	[ -f "$_dr_f" ] || return 0
-	local name servers changed=""
+	local name servers changed="" waiting="" marker="$HDIR/.dns_$1"
 	[ -n "$_HDUMP" ] || return 0
 	for name in "$1" "${1}_4" "${1}_6"; do
+		[ "$name" = "$1" ] || ! ucinet_has "$name" || continue
+		# Older watchdogs left an empty marker. New markers record each
+		# removed section so late DHCPv6 replies can be retried separately.
+		[ ! -s "$marker" ] || grep -qxF "$name" "$marker" || continue
 		grep -qxF "# Interface $name" "$_dr_f" && continue
 		servers=$(printf '%s' "$_HDUMP" | jsonfilter -e "@.interface[@.interface=\"$name\"]['dns-server'][*]" 2>/dev/null)
-		[ -n "$servers" ] || continue
+		if [ -z "$servers" ]; then
+			[ ! -s "$marker" ] || waiting=1
+			continue
+		fi
 		{ printf '# Interface %s\n' "$name"; printf 'nameserver %s\n' $servers; } >> "$_dr_f" || return 1
 		changed=1
 	done
-	rm -f "$HDIR/.dns_$1"
+	[ -n "$waiting" ] || rm -f "$marker"
 	[ -n "$changed" ] || return 0
 	killall -HUP dnsmasq 2>/dev/null
 	_ev "returned DNS servers of $1"
@@ -562,6 +666,7 @@ enforce() {
 	# and persistent failback penalties. Ignore temporary penalties on dead links.
 	_e_best_up=""; _e_selected="$selected"
 	_e_anyup=""; _e_cnt=0; _e_dead=""
+	_history_devices=""
 	for _e_f in "$HDIR"/*; do
 		[ -f "$_e_f" ] || continue; case "$_e_f" in */.t|*.heal|*.demoted|*.nosim|*.nodata|*.mmoff|*.on2g|*.srch|*.radio|*.mmbusy|*.noproto) continue ;; esac
 		read -r _e_st failures _ _ _ < "$_e_f" || continue
@@ -598,6 +703,7 @@ enforce() {
 		read -r _e_st _ _ _ _ < "$_e_f" || continue
 		mbim_dns_fix "$_e_if"
 		_e_dev=$(iface_dev "$_e_if")
+		_history_devices="$_history_devices $_e_if:$_e_dev"
 		[ -n "$_e_dev" ] || continue
 		if uplink_manual_blocked "$_e_if" "$selected" "$H_MAN"; then
 			case "$devices " in *" $_e_dev "*) ;; *) uplink_drop_main_defaults "$_e_dev" ;; esac
@@ -613,7 +719,7 @@ enforce() {
 			[ "$PEN" -gt $((highest + 9)) ] || _e_want=$((highest + 10 + _e_base))
 			_e_ta=$(_rt4_args "$_e_if")
 			_e_cur=$(ip -4 route show default $_e_ta 2>/dev/null | awk -v d="$_e_dev" '
-				$0 ~ (" dev " d " ") || $0 ~ (" dev " d "$") {
+				index($0 " ", " dev " d " ") {
 					m = 0
 					for (i = 1; i <= NF; i++) if ($i == "metric") m = $(i + 1)
 					print m; exit
@@ -628,9 +734,9 @@ enforce() {
 		     && [ -f "$_e_f.demoted" ] && [ "$_e_if" != "$selected" ]; then
 			_e_target=$((_e_base + PEN))
 		else
-			if ip -4 route show default $(_rt4_args "$_e_if") 2>/dev/null | grep -E " dev $_e_dev( |$)" | grep -qE "metric $((_e_base + PEN))( |$)"; then
+			if ip -4 route show default $(_rt4_args "$_e_if") 2>/dev/null | awk -v d="$_e_dev" 'index($0 " ", " dev " d " ")' | grep -qE "metric $((_e_base + PEN))( |$)"; then
 				_ev "$_e_if - restoring priority (metric $_e_base)"
-				[ "$_e_st" != up ] || : > "$HDIR/.dns_$_e_if"
+				[ "$_e_st" != up ] || [ -f "$HDIR/.dns_$_e_if" ] || : > "$HDIR/.dns_$_e_if"
 			fi
 			_e_target=$_e_base
 		fi
@@ -648,8 +754,10 @@ enforce() {
 	done
 	if [ "$chosen" != "$last_full" ]; then
 		if [ -n "$chosen" ]; then
+			_ev "$chosen selected for full access"
 			printf '%s\n' "$chosen" > "$HDIR/.chosen_full"
 		else
+			_ev "$last_full full access preference ended"
 			rm -f "$HDIR/.chosen_full"
 		fi
 	fi
@@ -810,6 +918,98 @@ _heal_telstra() {
 	_ev "healing $iface: reconnecting silent Telstra session ($count/$HEAL_MAX)"
 }
 
+# A failed public probe is not evidence that the radio needs a reset.
+_recovery_note() {
+	printf '%s %s\n' "$2" "${3:-0}" >"$HDIR/.recovery_$1"
+}
+
+_wds_state() {
+	local iface=$1 path=$2 dev=$3 wdm st cid ids answer
+	wdm=$(uci -q get "network.$iface.device")
+	case "$wdm" in /dev/cdc-wdm[0-9]*) ;; *) return 1 ;; esac
+	case "${wdm#/dev/cdc-wdm}" in *[!0-9]*) return 1 ;; esac
+	[ -c "$wdm" ] && [ -d "/sys/class/net/$dev/device/usbmisc/${wdm##*/}" ] || return 1
+	case "$(readlink -f "/sys/class/net/$dev/device")" in *"/$path:"*) ;; *) return 1 ;; esac
+	command -v uqmi >/dev/null && command -v fuser >/dev/null || return 1
+	# Called in command substitution. Never open a port held by another client.
+	exec 7>"/var/lock/5gmodem_qmi_${wdm##*/}.lock"
+	flock -n 7 || return 1
+	st=$(ifstatus "$iface" 2>/dev/null) || return 1
+	set -- $(printf '%s' "$st" | jsonfilter -e '@.proto' -e '@.up' -e '@.pending' -e '@.autostart' -e '@.l3_device')
+	case "$1" in qmi|qmiraw) ;; *) return 1 ;; esac
+	[ "$2:$3:$4:$5" = "true:false:true:$dev" ] || return 1
+	ids=$(printf '%s' "$st" | jsonfilter -e '@.data.cid_4' -e '@.data.cid_6')
+	[ -n "$ids" ] || return 1
+	for cid in $ids; do
+		case "$cid" in ''|*[!0-9]*) return 1 ;; esac
+		[ "$cid" -lt 255 ] && [ "$cid" -gt 0 ] || return 1
+		fuser "$wdm" >/dev/null 2>&1 && return 1
+		answer=$(uqmi -s -d "$wdm" -t 2000 --set-client-id "wds,$cid" --get-data-status 2>/dev/null) || return 1
+		case "$answer" in
+			'"disconnected"'|disconnected) ;;
+			'"connected"'|connected) echo connected; return ;;
+			*) return 1 ;;
+		esac
+	done
+	echo lost
+}
+
+_silent_recovery() {
+	local iface=$1 path=$2 proto=$3 now=$4 dev rx lastdev prev since count=0 due=0 reason=silent delay status
+	local file="$HDIR/$1.nodata" over baseline
+	dev=$(iface_dev "$iface")
+	case "$dev" in ''|*[!a-zA-Z0-9_.:-]*) return 0 ;; esac
+	rx=$(cat "/sys/class/net/$dev/statistics/rx_packets" 2>/dev/null)
+	case "$rx" in ''|*[!0-9]*) _recovery_note "$iface" unknown; return ;; esac
+	read -r over 2>/dev/null < "/sys/class/net/$dev/statistics/rx_over_errors" || over=-
+	case "$over" in ''|*[!0-9]*) over=- ;; esac
+	if [ -s "$file" ]; then
+		read -r count due lastdev prev since baseline < "$file"
+		case "$count:$due:$since" in *[!0-9:]*|:*|*::*|*:) count=0; due=0; lastdev= ;; esac
+	fi
+	if [ "$dev" != "$lastdev" ] || [ "$rx" != "$prev" ]; then
+		printf '%s %s %s %s %s %s\n' "$count" "$due" "$dev" "$rx" "$now" "$over" > "$file"
+		[ "$due" -gt $((now+90)) ] || due=$((now+90))
+		if [ "$dev" = "$lastdev" ]; then reason=traffic; else reason=wait; fi
+		_recovery_note "$iface" "$reason" "$due"
+		return
+	fi
+	[ "$count" -lt 4 ] || { _recovery_note "$iface" exhausted; return; }
+	[ "$now" -ge "$due" ] && [ $((now-since)) -ge 90 ] || return 0
+	# Positive evidence of restricted service vetoes even a soft reconnect.
+	if [ -n "$H_RTGT" ]; then
+		command -v curl >/dev/null || { _recovery_note "$iface" unknown; return; }
+		if probe_restricted "$dev"; then
+			printf '%s %s %s %s %s %s\n' "$count" "$due" "$dev" "$rx" "$now" "$over" > "$file"
+			_recovery_note "$iface" limited
+			return
+		fi
+	fi
+	# A rising USB overrun count is evidence of a receive problem, not
+	# permission to change the MTU or reset hardware. Ignore stale totals.
+	case "$baseline" in
+		''|*[!0-9]*) ;;
+		*) if [ "$over" != - ] && [ "$over" -gt "$baseline" ]; then reason=overflow; fi ;;
+	esac
+	case "$proto" in
+		qmi|qmiraw)
+			status=$(_wds_state "$iface" "$path" "$dev") || status=unknown
+			[ "$status" != lost ] || reason=lost ;;
+	esac
+	[ "$(iface_dev "$iface")" = "$dev" ] && [ "$(cat "/sys/class/net/$dev/statistics/rx_packets")" = "$rx" ] || return 0
+	iface_dialing "$iface" && return 0
+	cell_trial_active "$path" changing && return 0
+	count=$((count+1))
+	case "$count" in 1) delay=300 ;; 2) delay=900 ;; *) delay=1800 ;; esac
+	[ -z "$_h_anyup" ] || delay=$((delay*2))
+	[ "$delay" -ge "$HEAL_COOLDOWN" ] || delay=$HEAL_COOLDOWN
+	due=$((now+delay))
+	printf '%s %s %s %s %s %s\n' "$count" "$due" "$dev" "$rx" "$now" "$over" > "$file" || return 0
+	if [ "$count" = 4 ]; then _recovery_note "$iface" exhausted; else _recovery_note "$iface" "$reason" "$due"; fi
+	_ev "healing $iface: $reason, reconnecting data only ($count/4)"
+	_heal_start _heal_reconnect "$iface"
+}
+
 heal() {
 	[ "$H_HEAL" = "1" ] || [ "$H_HEALWIFI" = "1" ] || return 0
 	local failures native_iface best_up="$1" selected="$2" priority
@@ -880,9 +1080,10 @@ heal() {
 					continue
 				fi
 			fi
-			_h_auto=$(printf '%s' "$_HDUMP" | jsonfilter \
-				-e "@.interface[@.interface=\"$_h_if\"].autostart" 2>/dev/null)
-			[ "$_h_auto" = "false" ] && continue
+			wifi_target "$_h_if" "$_HDUMP" || {
+				[ "$?" != 1 ] || rm -f "$_h_f.heal"
+				continue
+			}
 			if [ "$_h_st" = down ]; then
 				_h_wip=$(printf '%s' "$_HDUMP" | jsonfilter \
 					-e "@.interface[@.interface=\"$_h_if\"]['ipv4-address'][0].address" 2>/dev/null)
@@ -898,10 +1099,8 @@ heal() {
 					fi
 				fi
 			fi
-			_h_stan=$(wifi_sta_count "$_h_if")
-			[ "$_h_stan" -gt 0 ] || continue
 			_h_multi=""
-			if [ "$_h_stan" -gt 1 ]; then
+			if [ "$_w_count" -gt 1 ]; then
 				_h_multi=1
 				_h_mw="/tmp/5gmodem/health.multi.$_h_if"
 				_h_mwt=$(cat "$_h_mw" 2>/dev/null)
@@ -940,50 +1139,21 @@ heal() {
 				_h_attempt="$_h_n/$HEAL_MAX"
 			fi
 			if [ "$_h_step" -lt 1 ] && [ "$_h_st" = down ]; then
-				_h_next=1
-				_ev "healing $_h_if: reconnecting Wi-Fi ($_h_attempt)"
-				_heal_start _heal_reconnect "$_h_if"
+				_h_next=1; _h_action=reconnect
 			elif [ -n "$_h_anyup" ] || [ "$_h_step" -lt 2 ]; then
-				_h_next=2
-				_h_sta=$(printf '%s' "$_HDUMP" | jsonfilter \
-					-e "@.interface[@.interface=\"$_h_if\"].device" 2>/dev/null | head -1)
-				if [ -n "$_h_sta" ]; then
-					_ev "healing $_h_if: reconnecting station $_h_sta ($_h_attempt)"
-					( exec 9>&-
-					  _heal_cmd ubus call "wpa_supplicant.$_h_sta" control '{"command":"REASSOCIATE"}' \
-					    || _heal_cmd iw dev "$_h_sta" disconnect
-					  sleep 6; _heal_cmd iface_up "$_h_if" ) >/dev/null 2>&1 </dev/null &
-				else
-					_ev "healing $_h_if: station unknown, reconnecting the interface ($_h_attempt)"
-					_heal_start _heal_reconnect "$_h_if"
-				fi
+				_h_next=2; _h_action=reconnect
+				[ -z "$_w_sta" ] || _h_action=station
 			elif [ "$_h_step" -lt 3 ] || [ -n "$_h_multi" ]; then
-				_h_next=3
-				_h_radio=$(wifi_radio_for "$_h_if")
-				if [ -n "$_h_radio" ]; then
-					_ev "healing $_h_if: rebuilding radio $_h_radio ($_h_n/$HEAL_MAX)"
-					( exec 9>&-
-					  _heal_cmd ubus call network.wireless down "{\"device\":\"$_h_radio\"}"
-					  sleep 2
-					  _heal_cmd ubus call network.wireless up "{\"device\":\"$_h_radio\"}"
-					  sleep 3; _heal_cmd iface_up "$_h_if" ) >/dev/null 2>&1 </dev/null &
-				else
-					_ev "healing $_h_if: radio unknown, reconnecting the interface ($_h_n/$HEAL_MAX)"
-					_heal_start _heal_reconnect "$_h_if"
-				fi
+				_h_next=3; _h_action=radio
 			else
-				_h_next=4
-				_ev "healing $_h_if: rebuilding the whole network, network reload ($_h_n/$HEAL_MAX)"
-				( exec 9>&-
-				  _heal_cmd ubus call network reload; sleep 2; _heal_cmd wifi up; sleep 3
-				  _heal_cmd ifup "$_h_if" ) >/dev/null 2>&1 </dev/null &
+				_h_next=4; _h_action=reload
 			fi
-			printf '%s %s %s\n' "$_h_next" "$_h_now" "$_h_n" > "$HDIR/$_h_if.heal"
-			[ "$_h_n" -ge "$HEAL_MAX" ] && _ev "healing $_h_if: attempts exhausted - manual intervention needed"
+			_heal_start wifi_recover "$_h_if" "$_h_action" "$_h_next" "$_h_now" "$_h_n" "$_h_attempt"
 			continue
 		fi
 		case "$_h_st" in
-			down) _h_regnow="" ;;
+			down) [ "$failures" -ge "${H_FAILN:-3}" ] || continue
+				_h_regnow="" ;;
 			gone)
 				case "$_h_since" in ''|*[!0-9]*) continue ;; esac
 				_h_regnow=""
@@ -1036,7 +1206,7 @@ heal() {
 		case "$_h_step" in ''|*[!0-9]*) _h_step=0 ;; esac
 		case "$_h_last" in ''|*[!0-9]*) _h_last=0 ;; esac
 		case "$_h_n" in ''|*[!0-9]*) _h_n=0 ;; esac
-		[ "$_h_n" -lt "$HEAL_MAX" ] || continue
+		[ "$_h_n" -lt "$HEAL_MAX" ] || { _recovery_note "$_h_if" exhausted; continue; }
 		_h_now=$(uptime_s)
 		if [ "$_h_st" != gone ] || [ "$_h_last" != 0 ]; then
 			[ $((_h_now - _h_last)) -ge "$HEAL_COOLDOWN" ] || continue
@@ -1059,7 +1229,7 @@ heal() {
 		esac
 		_h_lip=$(printf '%s' "$_HDUMP" | jsonfilter \
 			-e "@.interface[@.interface=\"$_h_if\"]['ipv4-address'][0].address" 2>/dev/null)
-		[ -n "$_h_lip" ] || _h_lip=$(printf '%s' "$_HDUMP" | jsonfilter \
+		[ -n "$_h_lip" ] || ucinet_has "${_h_if}_4" || _h_lip=$(printf '%s' "$_HDUMP" | jsonfilter \
 			-e "@.interface[@.interface=\"${_h_if}_4\"]['ipv4-address'][0].address" 2>/dev/null)
 		if [ -n "$_h_lip" ]; then
 			_h_l3=$(printf '%s' "$_HDUMP" | jsonfilter \
@@ -1069,53 +1239,24 @@ heal() {
 				_h_lip=""
 			fi
 		fi
+		# Dynamic children can outlive a stale netifd snapshot.
 		if [ -z "$_h_lip" ]; then
 			_h_l3=$(iface_dev "$_h_if")
 			[ -z "$_h_l3" ] || _h_lip=$(_global_ipv6 "$_h_l3")
+			if [ -z "$_h_lip" ] && [ -n "$_h_l3" ] && ip -4 addr show dev "$_h_l3" scope global 2>/dev/null | grep -q ' inet '; then
+				_h_lip=present
+			fi
 		fi
 		if [ -n "$_h_lip" ]; then
-			_h_2g=""
-			_h_mk=$(echo "$_h_path" | tr -c 'A-Za-z0-9' '_')
-			_h_ms="/tmp/5gmodem/metrics_${_h_mk}.json"
-			if [ -s "$_h_ms" ]; then
-				_h_mst=$(cat "/tmp/5gmodem/metrics_${_h_mk}.stamp" 2>/dev/null)
-				case "$_h_mst" in
-					''|*[!0-9]*) ;;
-					*) if [ $(( $(uptime_s) - _h_mst )) -le 300 ]; then
-						case "$(jsonfilter -i "$_h_ms" -e '@.mode' 2>/dev/null)" in
-							*GSM*|*EDGE*|*GPRS*|2G*) _h_2g=1 ;;
-						esac
-					   fi ;;
-				esac
-			fi
-			if [ -n "$_h_2g" ]; then
-				if [ ! -f "$HDIR/$_h_if.on2g" ]; then
-					: > "$HDIR/$_h_if.on2g"
-					_ev "$_h_if: modem dropped to 2G and data is dead - treating as a failure, healing continues"
-				fi
-			else
-				rm -f "$HDIR/$_h_if.on2g"
-				if [ ! -f "$HDIR/$_h_if.nodata" ]; then
-					printf 'try %s\n' "$(uptime_s)" > "$HDIR/$_h_if.nodata"
-					rm -f "$HDIR/$_h_if.heal"
-					_ev "$_h_if: has an address ($_h_lip) but no traffic - one reconnect before calling it a carrier restriction"
-					_heal_start _heal_reconnect "$_h_if"
-					continue
-				fi
-				_h_nd=$(cat "$HDIR/$_h_if.nodata" 2>/dev/null)
-				case "$_h_nd" in
-					try\ *)
-						_h_ndt=${_h_nd#try }
-						case "$_h_ndt" in ''|*[!0-9]*) _h_ndt=0 ;; esac
-						[ $(( $(uptime_s) - _h_ndt )) -ge 120 ] || continue
-						: > "$HDIR/$_h_if.nodata"
-						_ev "$_h_if: still no traffic after a reconnect ($_h_lip) - looks like a carrier restriction, healing stopped"
-						;;
-				esac
-				continue
-			fi
+			_silent_recovery "$_h_if" "$_h_path" "$_h_pr" "$_h_now"
+			continue
 		fi
-		rm -f "$HDIR/$_h_if.nodata"
+		# Preserve the retry budget while netifd temporarily removes the IP.
+		if [ -s "$HDIR/$_h_if.nodata" ]; then
+			read -r _ _h_due _ < "$HDIR/$_h_if.nodata"
+			case "$_h_due" in ''|*[!0-9]*) ;; *) [ "$_h_now" -ge "$_h_due" ] || continue ;; esac
+		fi
+		_h_mmi=""
 		if command -v mmcli >/dev/null 2>&1; then
 			_h_mmi=$("$RES/modemswitch.sh" mmindex "$_h_path" 2>/dev/null)
 			if [ -n "$_h_mmi" ]; then
@@ -1149,12 +1290,16 @@ heal() {
 						fi
 						continue ;;
 					connected)
-						standby_active && return 0
-						mm_ghost_bearer "$_h_if" "$_h_mmi"
-						case $? in
-							0) _ev "healing $_h_if: ModemManager stuck in 'connected' after a failed disconnect - modem reset"; continue ;;
-							2) continue ;;
-						esac ;;
+						if [ -n "$_h_anyup" ] || [ -f "$HDIR/.hard_$_h_if" ]; then
+							_h_cap=1
+						else
+							standby_active && return 0
+							mm_ghost_bearer "$_h_if" "$_h_mmi"
+							case $? in
+								0) _ev "healing $_h_if: ModemManager stuck in 'connected' after a failed disconnect - modem reset"; continue ;;
+								2) continue ;;
+							esac
+						fi ;;
 				esac
 			fi
 		fi
@@ -1179,6 +1324,11 @@ heal() {
 		fi
 		if [ "$_h_next" = 3 ] && { [ -z "$H_PSCRIPT" ] || [ ! -x "$H_PSCRIPT" ]; } \
 		   && ! "$RES/reboot_modem.sh" hasusbpower "$_h_path" 2>/dev/null | grep -q '"method":"[a-z]'; then
+			_h_next=1
+		fi
+		if [ "$_h_next" -ge 2 ] && { [ -n "$_h_anyup" ] || [ -f "$HDIR/.hard_$_h_if" ]; }; then
+			if [ -n "$_h_anyup" ]; then _recovery_note "$_h_if" backup "$((_h_now+HEAL_COOLDOWN))"; fi
+			[ -z "$_h_absent" ] || continue
 			_h_next=1
 		fi
 		if [ "$_h_next" -ge 2 ] && [ -z "$_h_hilink" ] && [ -n "$_h_at" ] && [ -e "$_h_at" ]; then
@@ -1209,7 +1359,12 @@ heal() {
 			[ "$_h_n" -ge "$HEAL_MAX" ] && _ev "healing $_h_if: attempts exhausted - manual intervention needed"
 			continue
 		fi
-		[ "$_h_next" -ge 2 ] && rm -f "$HDIR/$_h_if.radio"
+		if [ "$_h_next" -ge 2 ]; then
+			# Final live recheck after slow AT queries, before any reset.
+			iface_up_or_dialing "$_h_if" && continue
+			( set -C; : > "$HDIR/.hard_$_h_if" ) 2>/dev/null || continue
+			rm -f "$HDIR/$_h_if.radio"
+		fi
 		case "$_h_next" in
 			1)
 				_ev "healing $_h_if: reconnecting the interface ($_h_n/$HEAL_MAX)"
@@ -1380,13 +1535,85 @@ _off_cleanup() {
 	exit 0
 }
 
+# Sample the result of enforcement under health.lock. No AT, probe, route
+# change, flash write or independent timer. Store only transitions in RAM.
+_link_history() {
+	local dir=/tmp/5gmodem/stats now wall last prev primary device pair name dev state access role
+	local hidden snapshot="" auto chosen="" metric best="" manual="" gap=0
+	[ "$(uci -q get "$CFG.@5gmodem[0].show_stats")" != 0 ] || return 0
+	[ -d "$dir" ] || mkdir -p "$dir" || return 0
+	hidden=$(conf hidden_uplinks)
+	primary=""; device=""
+	[ ! -f /tmp/5gmodem/uplink.primary ] || read -r primary device < /tmp/5gmodem/uplink.primary
+	case "$primary" in *_4|*_6) ucinet_has "$primary" || primary=${primary%_[46]} ;; esac
+	if [ -z "$device" ]; then
+		device=$(ip -6 route show default 2>/dev/null | awk '
+			$1=="default" && !/(linkdown|dead|unreachable)/ {
+				d=""; m=0
+				for (i=2;i<NF;i++) { if ($i=="dev") d=$(i+1); if ($i=="metric") m=$(i+1)+0 }
+				if (d!="" && (best=="" || m<metric)) {best=d; metric=m}
+			} END {print best}')
+	fi
+	[ ! -f "$HDIR/.chosen_full" ] || read -r chosen < "$HDIR/.chosen_full"
+	[ ! -f /tmp/5gmodem/uplink.manual ] || read -r manual < /tmp/5gmodem/uplink.manual
+	for pair in $_history_devices; do
+		name=${pair%%:*}
+		uplink_manual_blocked "$name" "$_e_selected" "$H_MAN" && continue
+		metric=$(base_metric "$name")
+		if [ -z "$best" ] || [ "$metric" -lt "$best" ]; then best=$metric; fi
+	done
+	for pair in $_history_devices; do
+		name=${pair%%:*}; dev=${pair#*:}
+		case "$name" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+		uplink_is_hidden "$name" "$hidden" && continue
+		read -r state _ < "$HDIR/$name" || continue
+		case "$state" in up|down|gone|unknown) ;; *) continue ;; esac
+		if uplink_manual_blocked "$name" "$_e_selected" "$H_MAN"; then
+			state=manual
+		elif [ "$state" = up ]; then
+			access=""
+			[ ! -s "$HDIR/.access_$name" ] || read -r access _ < "$HDIR/.access_$name"
+			case "$access" in limited|full) state=$access ;; esac
+			[ "$state" != up ] || [ ! -f "$HDIR/.restricted_$name" ] || state=limited
+		elif [ "$state" = gone ] || [ "$state" = down ]; then
+			auto=$(printf '%s' "$_HDUMP" | jsonfilter -e "@.interface[@.interface=\"$name\"].autostart" 2>/dev/null)
+			if [ "$auto" = false ] || [ "$(ucinet_get "$name" disabled)" = 1 ] ||
+			   [ "$(ucinet_get "$name" auto)" = 0 ]; then state=manual; fi
+		fi
+		role=idle
+		if [ -n "$dev" ] && [ "$dev" = "$device" ] &&
+		   { [ -z "$primary" ] || [ "$primary" = "$name" ] || [ "$primary" = "$dev" ]; }; then
+			role=active
+			[ "$(base_metric "$name")" -le "${best:-0}" ] || role=backup
+			[ "$chosen" != "$name" ] || role=preferred
+			[ "$_e_selected" != "$name" ] && [ "$manual" != "$device" ] || role=selected
+		fi
+		snapshot="${snapshot:+$snapshot }$name:$state:$role"
+	done
+	now=$(uptime_s)
+	prev=""; last=0
+	[ ! -s "$dir/links.last" ] || read -r last prev < "$dir/links.last"
+	case "$last" in ''|*[!0-9]*) last=0 ;; esac
+	[ "$((now - last))" -le "$((H_INT * 3 + 30))" ] || gap=$last
+	if [ "$snapshot" != "$prev" ] || [ "$gap" != 0 ]; then
+		wall=$(date +%s)
+		{
+			[ ! -s "$dir/links" ] || tail -n 62 "$dir/links"
+			[ "$gap" = 0 ] || printf '%s 0 -\n' "$gap"
+			printf '%s %s %s\n' "$now" "$wall" "${snapshot:--}"
+		} > "$dir/links.$$" && mv "$dir/links.$$" "$dir/links" || return 0
+	fi
+	printf '%s %s\n' "$now" "$snapshot" > "$dir/links.last.$$" && mv "$dir/links.last.$$" "$dir/links.last"
+}
+
 _watchdog_round() {
 	standby_active && return 0
-	round
+	round || return 0
 	standby_active && return 0
 	access_round
 	standby_active && return 0
 	enforce
+	( _link_history ) >/dev/null 2>&1 || :
 	[ "$1" != heal ] || _heal_cmd heal "$_e_best_up" "$_e_selected"
 }
 
@@ -1418,9 +1645,14 @@ event)
 	[ "$H_EN" = "1" ] && ! standby_active || exit 0
 	case " $(wan_nets) " in *" $2 "*) ;; *) exit 0 ;; esac
 	mkdir -p "$HDIR"
+	# A round scans all WANs. Keep just one waiter for a burst across
+	# interfaces, then let events arriving during that round queue a follow-up.
+	exec 8>"/tmp/5gmodem/health-event.lock"
+	flock -n 8 || exit 0
 	_ev_t0=$(uptime_s)
 	exec 9>"/tmp/5gmodem/health.lock"
 	flock 9 || exit 0
+	exec 8>&-
 	# a hotplug burst queues one event per interface; a round that started
 	# after this event already saw it, and every extra round counts one more
 	# probe toward fail_n
@@ -1432,6 +1664,9 @@ event)
 dnsfix)
 	# works with the watchdog off too: without it nobody else gives an MBIM link its DNS back
 	_df_if="${2%_[46]}"
+	if [ "$_df_if" != "$2" ] && [ -n "$(uci -q get "network.$2.proto")" ]; then
+		_df_if=$2
+	fi
 	[ -n "$_df_if" ] && mbim_dns_fix "$_df_if"
 	exit 0
 	;;

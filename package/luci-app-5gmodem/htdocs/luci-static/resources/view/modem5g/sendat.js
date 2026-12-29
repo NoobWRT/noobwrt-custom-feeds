@@ -174,6 +174,7 @@ return view.extend({
 		return fs.exec(exec, args).then(function(res) {
 			var so = (res && res.stdout || '').replace(/^(?=\n)$|^\s*|\s*$|\n\n+/gm, '');
 			var se = (res && res.stderr || '').replace(/^(?=\n)$|^\s*|\s*$|\n\n+/gm, '');
+			if (se === 'port busy') { se = _('The modem AT port is busy, try again'); }
 			self.fillEntry(entry, so, se);
 		}).catch(function(err) {
 			self.fillEntry(entry, '', String(err));
@@ -451,8 +452,7 @@ return view.extend({
 			L.resolveDefault(fs.exec('/usr/share/5gmodem/modemswitch.sh', [ 'smsopt', 'atport=' + newModem.comm_port ]), null).then(function() {
 				let modemText = document.querySelector('.modem-display-text');
 				if (modemText) {
-					let label = newModem.modem + (newModem.user_desc ? ' (' + newModem.user_desc + ')' : '');
-					modemText.textContent = label;
+					dom.content(modemText, modemtabs.serialLabel(newModem));
 				}
 			});
 		}
@@ -460,7 +460,7 @@ return view.extend({
 
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40228, [ editors, modemtabs, mutil, atexplain ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40243, [ editors, modemtabs, mutil, atexplain ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {
@@ -552,7 +552,7 @@ return view.extend({
 		if (!serialModems.length) { return ''; }
 		let currentPort = uci.get('5gmodem', 'sms', 'atport');
 		let currentModem = serialModems.find(function(s) { return s.comm_port === currentPort; }) || serialModems[0];
-		let label = currentModem.modem + (currentModem.user_desc ? ' (' + currentModem.user_desc + ')' : '');
+		let label = modemtabs.serialLabel(currentModem);
 		let buttonsDisabled = (serialModems.length > 1) ? null : true;
 		return E('div', { 'class': 'tg-at-pager' }, [
 			E('span', { 'class': 'tg-at-lbl' }, _('Select modem')),

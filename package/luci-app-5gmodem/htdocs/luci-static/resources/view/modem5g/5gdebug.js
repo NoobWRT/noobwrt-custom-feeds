@@ -97,7 +97,7 @@ function pill(kind, text) {
 function ucfirst(s) { s = String(s || ''); return s.charAt(0).toUpperCase() + s.slice(1); }
 function maskImei(v) {
 	v = String(v || '');
-	return v.length > 6 ? '••••' + v.slice(-4) : v;
+	return v.length > 6 ? '••••' + v.slice(-4) : '••••';
 }
 
 // USB routers can report an IMEI in the live snapshot without storing it in UCI.
@@ -267,7 +267,7 @@ return view.extend({
 
 	load: function() {
 		var self = this, args = arguments;
-		return fresh.check(40228, [ modemtabs, mutil, usbpairs ]).then(function() { return self._load5g.apply(self, args); });
+		return fresh.check(40243, [ modemtabs, mutil, usbpairs ]).then(function() { return self._load5g.apply(self, args); });
 	},
 
 	_load5g: function() {
@@ -1021,7 +1021,7 @@ return view.extend({
 		_hd.portRow = E('div', { 'class': 'tginfo-ip' }, [ E('span', { 'class': 'tginfo-iplabel' }, _('Port') + ':'), _hd.port ]);
 		_hd.atRow = E('div', { 'class': 'tginfo-ip', 'title': _('Port for AT / SMS / USSD'), 'style': 'display:none' },
 			[ E('span', { 'class': 'tginfo-iplabel' }, 'AT:'), _hd.at ]);
-		_hd.apnRow = E('div', { 'class': 'tginfo-ip' }, [ E('span', { 'class': 'tginfo-iplabel' }, 'APN:'), _hd.apn, ' ', _hd.apnMode ]);
+		_hd.apnRow = E('div', { 'class': 'tginfo-ip tg-private-field' }, [ E('span', { 'class': 'tginfo-iplabel' }, 'APN:'), _hd.apn, ' ', _hd.apnMode ]);
 		_hd.portRow.style.display = activeIsHilink ? 'none' : '';
 		if (mIfExists) {
 			var apnSet = uci.get('network', mIfName, 'apn') || '';
@@ -2116,6 +2116,32 @@ return view.extend({
 		};
 		}
 
+		function usbOption(key, title, description) {
+			if (!activePath || !activeVp || !new RegExp('^' + key + '=1$', 'm').test(String(res[8] || ''))) { return; }
+			var flag = s.taboption('expert', form.Flag, '_' + key, title, description);
+			flag.default = '0';
+			flag.rmempty = false;
+			flag.load = function() {
+				return uci.get('5gmodem', mSec, key) === activeVp ? '1' : '0';
+			};
+			flag.remove = function() { return Promise.resolve(); };
+			flag.write = function(section_id, value) {
+				var control = this.getUIElement(section_id);
+				return fs.exec('/usr/share/5gmodem/setopt.sh',
+					[ 'usbcompat', activePath, activeVp, key, String(value) ]).then(function(result) {
+					if (result.code !== 0) { throw new Error(key); }
+				}).catch(function(err) {
+					if (control) { control.setValue(String(value) === '1' ? '0' : '1'); }
+					ui.addNotification(null, E('p', _('Could not apply the USB modem setting.')), 'error');
+					throw err;
+				});
+			};
+		}
+		usbOption('usb_awake', _('Disable USB autosuspend for this modem'));
+		usbOption('usb_no_lpm', _('Disable USB 2.0 link power management for this modem'));
+		usbOption('hnat_guard', _('Protect modem traffic from MediaTek HNAT'),
+			_('Disables HNAT for the entire router while this modem is the primary IPv4 connection and listed by HNAT. Use if ping works but websites fail.'));
+
 		if (!activeIsHilink) {
 		o = s.taboption('expert', form.Flag, '_no_at', _('No background AT polling'),
 			_('Stop all automatic AT exchange with this modem: metrics polling, the periodic SMS check, Telegram forwarding, SMS commands and archiving. Temperature, carrier aggregation and automatic SMS reception are lost; reading and sending SMS, USSD and the AT console still work when you use them. For firmware whose data session freezes more often while it is polled over AT (e.g. Quectel RM551E-GL).'));
@@ -2367,7 +2393,7 @@ return view.extend({
 		};
 		var alerts = pageAlerts.map(alertBox);
 
-		var _instant = { '_roaming': 1, '_ipwatch': 1, '_ippass': 1, '_mm_exclude': 1, '_mm_at': 1, '_no_at': 1, '_at_debug': 1, '_esim_show': 1 };
+		var _instant = { '_usb_awake': 1, '_usb_no_lpm': 1, '_hnat_guard': 1, '_roaming': 1, '_ipwatch': 1, '_ippass': 1, '_mm_exclude': 1, '_mm_at': 1, '_no_at': 1, '_at_debug': 1, '_esim_show': 1 };
 		var _instLast = {};
 		(s.children || []).forEach(function(o) {
 			if (!o || !_instant[o.option]) { return; }

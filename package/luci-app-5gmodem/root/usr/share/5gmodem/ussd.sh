@@ -228,6 +228,10 @@ send|reply|cancel)
 		if [ -n "$_ussd_path" ] && [ "$(uci -q get "$CFG.$_u_sec.kind")" = hilink ] && { [ ! -c "$_u_at" ] || hl_web_metrics "$_u_sec"; }; then
 			_u_hl=$(uci -q get "$CFG.$_u_sec.hl_api")
 			[ -n "$_u_hl" ] || _u_hl=$("$RES/hilink.sh" probe "$_ussd_path" 2>/dev/null | jsonfilter -e '@.classify' 2>/dev/null)
+			if [ "$_u_hl" = mm200 ]; then
+				[ "$1" = send ] || { echo '{"error":"unsupported"}'; exit 1; }
+				_native_ussd mm200 "Modem rejected or did not answer the USSD request" "$RES/hilink.sh" ussd "$2" "$_ussd_path"
+			fi
 			if [ "$_u_hl" = zte ]; then
 				case "$1" in send) _ussd_action=initiate ;; reply) _ussd_action=respond ;; cancel) _ussd_action=cancel ;; esac
 				_native_ussd zte "Modem rejected or did not answer the USSD request" \
@@ -280,9 +284,9 @@ mm)
 		fi
 		_try=0
 		while :; do
-			OUT=$(mmcli -m "$2" --timeout=40 "--3gpp-ussd-$3=$4" 2>/tmp/5gmodem/ussd.err)
-			ERR=$(cat /tmp/5gmodem/ussd.err 2>/dev/null)
-			rm -f /tmp/5gmodem/ussd.err
+			OUT=$(mmcli -m "$2" --timeout=40 "--3gpp-ussd-$3=$4" 2>/tmp/5gmodem/ussd.err.$$)
+			ERR=$(cat /tmp/5gmodem/ussd.err.$$ 2>/dev/null)
+			rm -f /tmp/5gmodem/ussd.err.$$
 			[ "$3" = initiate ] && [ "$_try" -lt 2 ] || break
 			case "$ERR" in
 				*"a session is already active"*|*"Aborted"*|*"terminated by network"*) : ;;
@@ -384,16 +388,19 @@ _st running starting
 
 	_try() {
 		set -- -d "$PORT"
+		# Older builds lack -t. Detect it before sending, never retry a USSD write.
+		if sms_tool -h 2>&1 | grep -qE '^[[:space:]]*-t[[:space:]]+<seconds>'; then
+			set -- "$@" -t "$((USSD_WAIT - 2))"
+		fi
 		[ "$(uci -q get "$CFG.sms.ussd")" = "0" ] || set -- "$@" -R
 		set -- "$@" -r
 		_cd=$(uci -q get "$CFG.sms.coding")
 		case "$_cd" in ''|auto) : ;; *) set -- "$@" -c "$_cd" ;; esac
 
 		at_lock "$PORT" 20 2>/dev/null || { OUT=""; ERR="port busy"; return 1; }
-		# sms_tool has no timeout of its own: a modem that never answers +CUSD
-		# kept the AT lock, and with it the metrics poller, for good.
+		# Keep the hard deadline even when the tool supports a reply timeout.
 		_tr_o=$(mktemp /tmp/5gmodem/ussd.out.XXXXXX 2>/dev/null) || _tr_o=/tmp/5gmodem/ussd.out.$$
-		sms_tool "$@" ussd "$CODE" > "$_tr_o" 2>/tmp/5gmodem/ussd.err </dev/null 7>&- 8>&- 9>&- &
+		sms_tool "$@" ussd "$CODE" > "$_tr_o" 2>/tmp/5gmodem/ussd.err.$$ </dev/null 7>&- 8>&- 9>&- &
 		_tr_p=$!
 		_tr_i=0
 		while kill -0 "$_tr_p" 2>/dev/null && [ "$_tr_i" -lt "$USSD_WAIT" ]; do
@@ -408,8 +415,8 @@ _st running starting
 		at_unlock 2>/dev/null
 		OUT=$(cat "$_tr_o" 2>/dev/null)
 		rm -f "$_tr_o"
-		ERR=$(cat /tmp/5gmodem/ussd.err 2>/dev/null)
-		rm -f /tmp/5gmodem/ussd.err
+		ERR=$(cat /tmp/5gmodem/ussd.err.$$ 2>/dev/null)
+		rm -f /tmp/5gmodem/ussd.err.$$
 		[ -n "$OUT" ]
 	}
 

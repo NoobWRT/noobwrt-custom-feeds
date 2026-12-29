@@ -26,6 +26,34 @@ RAW = ('+CPMS: "SM", 1, 15, "SM", 1, 15\r\nOK\r\n+CMGF: 0\r\nOK\r\n'
 
 @unittest.skipUnless(shutil.which('ucode'), 'requires ucode')
 class Bridge(unittest.TestCase):
+    def test_distance_only_from_matching_lte_anchor(self):
+        src = (SHARE/'fg360-telstra.uc').read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'read.uc'
+            def read(ta='8', act=7, rat=7, pci=0, channel=1300, count=2,
+                     sim='READY', reg='home network', end='OK'):
+                raw = ('### AT+ECELL\r\n'
+                       f'+ECELL: {count},{rat},"00000101","000A",001,01,{pci},40,20,-360,-40,{ta},12,,0,{channel},'
+                       '7,"00000102","000B",001,01,0,40,20,-372,-40,15,12,,0,1300\r\n'
+                       f'{end}\r\n')
+                path.write_text(src.replace("let extra = '';", 'let extra = '+json.dumps(raw)+';'))
+                payload = dict(modem=dict(sim=sim), network=dict(act=act,registration=reg),
+                               wan=dict(up=True), lte=dict(band='B3',earfcn=1300,pci=0,rsrp=-90))
+                if act in (11,13):
+                    payload['nr'] = dict(band='n78',arfcn=640000,pci=10,rsrp=-95)
+                return json.loads(subprocess.check_output(
+                    ['ucode',path],text=True,input=json.dumps(payload),timeout=3))
+
+            self.assertEqual(read()['bs_distance'], '625')
+            self.assertEqual(read('9', act=13)['bs_distance'], '703')
+            self.assertEqual(read('')['cid_dec'], '257')
+            for value in ('', '0', '-1', '1.5', '1283', '268435455', '4294967295'):
+                self.assertNotIn('bs_distance', read(value))
+            for args in (dict(act=11), dict(act=2), dict(rat=11), dict(pci=1),
+                         dict(channel=1400), dict(count=1), dict(sim='ABSENT'),
+                         dict(reg='searching'), dict(end='ERROR')):
+                self.assertNotIn('bs_distance', read(**args), args)
+
     def test_metrics_timeout_preserves_only_completed_blocks(self):
         payload = dict(modem=dict(sim='READY'), network=dict(act=7), wan=dict(up=False))
         with tempfile.TemporaryDirectory() as tmp:
@@ -282,6 +310,7 @@ class Services(unittest.TestCase):
             init = base/'service'
             nmea = base/'nmea'
             script.write_text((SHARE/'gps.sh').read_text().replace('/dev/gpsdl0','/dev/null')
+                              .replace('/dev/gps_emi',str(base/'emi'))
                               .replace('/etc/init.d/fg360-gnss',str(init))
                               .replace('/var/run/fg360-gnss/nmea',str(nmea)))
             (base/'lib.sh').write_text('secname() { echo m_ccci; }\n')
@@ -292,6 +321,12 @@ class Services(unittest.TestCase):
             env=dict(os.environ,GPS_RES=tmp,GPS_TMP=tmp,PATH=tmp+':'+os.environ['PATH'])
             def run(op):
                 return json.loads(subprocess.check_output(['sh',script,op,'for=ccci'],env=env,text=True,timeout=4))
+            self.assertTrue(run('caps')['pending'])
+            waiting = run('status')
+            self.assertEqual((waiting['family'], waiting['supported'], waiting['busy']), ('fg360', 0, 1))
+            self.assertEqual(run('on')['ok'], 0)
+            self.assertFalse((base/'on').exists())
+            (base/'emi').symlink_to('/dev/null')
             self.assertEqual(run('caps')['family'],'fg360')
             (base/'sleep').write_text('#!/bin/sh\nexit 0\n')
             (base/'sleep').chmod(0o755)

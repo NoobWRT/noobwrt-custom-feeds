@@ -216,9 +216,9 @@ return view.extend({
 			"</a>",
 		);
 		// Single source of truth for every supported DNS mode: value, dropdown
-		// label, and the platform predicate that enables it. Both the
-		// "not supported" notes and the dropdown values below are driven from
-		// this list, so adding a mode is a one-line change.
+		// label, and the platform predicate that enables it. The dropdown
+		// below (enabled and disabled entries alike) is driven from this
+		// list, so adding a mode is a one-line change.
 		var dnsModes = [
 			{
 				value: "dnsmasq.addnhosts",
@@ -291,16 +291,6 @@ return view.extend({
 				},
 			},
 		];
-		dnsModes.forEach(function (m) {
-			if (!m.supported(reply.platform)) {
-				text +=
-					"<br />" +
-					_("Please note that %s is not supported on this system.").format(
-						"<i>" + m.value + "</i>",
-					);
-			}
-		});
-
 		o = s1.taboption(
 			"tab_basic",
 			form.ListValue,
@@ -308,11 +298,43 @@ return view.extend({
 			_("DNS Service"),
 			text,
 		);
+		// Unsupported modes are still listed, but disabled and annotated, so
+		// users can see what becomes available by installing the resolver.
+		// A stored mode which is unsupported is replaced with the default one,
+		// or the first supported one if the default is unsupported as well; the
+		// config only changes when the user saves.
+		var supportedModes = [];
+		var unsupportedModes = [];
 		dnsModes.forEach(function (m) {
 			if (m.supported(reply.platform)) {
+				supportedModes.push(m.value);
 				o.value(m.value, m.label);
+			} else {
+				unsupportedModes.push(m.value);
+				o.value(
+					m.value,
+					_("%s (not supported on this system)").format(m.label),
+				);
 			}
 		});
+		o.renderWidget = function (section_id, option_index, cfgvalue) {
+			var value = cfgvalue != null ? cfgvalue : this.default;
+			if (supportedModes.length && unsupportedModes.indexOf(value) >= 0)
+				value =
+					supportedModes.indexOf(this.default) >= 0
+						? this.default
+						: supportedModes[0];
+			var node = form.ListValue.prototype.renderWidget.call(
+				this,
+				section_id,
+				option_index,
+				value,
+			);
+			node.querySelectorAll("option").forEach(function (opt) {
+				if (unsupportedModes.indexOf(opt.value) >= 0) opt.disabled = true;
+			});
+			return node;
+		};
 		o.default = "dnsmasq.servers";
 
 		o = s1.taboption(

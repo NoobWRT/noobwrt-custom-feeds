@@ -24,7 +24,7 @@ jobs:
         run: |
           git init "$BACKEND_DIR"
           git -C "$BACKEND_DIR" remote add origin https://github.com/obsy/modemdata.git
-          git -C "$BACKEND_DIR" fetch --depth=1 origin fbdc0b6a720647642e99c6fc8db933a767c9ead0
+          git -C "$BACKEND_DIR" fetch --depth=1 origin 422c5b3d96c241edbf9368cab52d07fa3be5fbf2
           git -C "$BACKEND_DIR" checkout --detach FETCH_HEAD
       - name: Validate companion patch and regressions
         env:

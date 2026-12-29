@@ -93,7 +93,7 @@ simwait_control_state() {
 				device-locked) echo locked; return ;;
 			esac ;;
 		mbimp)
-			answer=$(simwait_run 5 mbimcli -p -d "$device" --query-subscriber-ready-status)
+			answer=$(simwait_run 5 sh /usr/share/5gmodem/mbim-client.sh -p -d "$device" --query-subscriber-ready-status)
 			case "$(printf '%s\n' "$answer" | sed -n "s/^[[:space:]]*Ready state: *'\([^']*\)'.*/\1/p" | head -1)" in
 				initialized) echo ready; return ;;
 				sim-not-inserted) echo absent; return ;;
@@ -106,6 +106,21 @@ simwait_control_state() {
 simwait_state() {
 	local section="$1" path="$2" port="$3" owner="$4" answer index state interface
 	interface=$(uci -q get "5gmodem.$section.network")
+	case "$path" in
+		*.remoteproc)
+			local _QMI8916_PORT QMI_TARGET_PATH="$path"
+			_QMI8916_PORT=$(bam_qmi_port "$path" "$interface")
+			if [ -n "$_QMI8916_PORT" ]; then
+				answer=$(qmicli_p "$_QMI8916_PORT" --uim-get-card-status) || { echo unknown; return; }
+				case "$answer" in
+					*"Card state: 'present'"*"Application state: 'ready'"*) echo ready ;;
+					*"Card state: 'present'"*) echo unknown ;;
+					*"Card state: 'absent'"*) echo absent ;;
+					*) echo unknown ;;
+				esac
+				return
+			fi ;;
+	esac
 	if [ "$(uci -q get "5gmodem.$section.kind")" = hilink ]; then
 		answer=$(/usr/share/5gmodem/hilink.sh json "$path" 2>/dev/null)
 		state=$(printf '%s' "$answer" | jsonfilter -e '@.registration' 2>/dev/null)

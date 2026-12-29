@@ -7755,6 +7755,9 @@ msgstr "Modem không xác nhận thao tác mã PIN SIM"
 msgid "The modem is busy"
 msgstr "Modem đang bận"
 
+msgid "The FG360 GPS drivers are not ready. Waiting for the firmware to load them."
+msgstr "Trình điều khiển GPS của FG360 chưa sẵn sàng. Đang chờ phần sụn tải trình điều khiển."
+
 msgid "Could not read GPS data."
 msgstr "Không thể đọc dữ liệu GPS."
 
@@ -8051,3 +8054,144 @@ msgstr "Đổi cấu hình gộp sóng mang LTE sẽ ngắt Internet di động 
 
 msgid "The active profile differs from the saved one. Apply to save your choice for startup."
 msgstr "Cấu hình hiện tại khác với cấu hình đã lưu. Nhấn Áp dụng để lưu lựa chọn cho lần khởi động sau."
+
+msgid "Apply with rollback"
+msgstr "Áp dụng có hoàn tác"
+
+msgid "Average / peak"
+msgstr "Trung bình / đỉnh"
+
+msgid "Billing day"
+msgstr "Ngày bắt đầu chu kỳ"
+
+msgid "Check the modem settings manually."
+msgstr "Kiểm tra thủ công cài đặt modem."
+
+msgid "Connection check"
+msgstr "Kiểm tra kết nối"
+
+msgid "No verified connection or reversible setting."
+msgstr "Không xác nhận được kết nối hoặc khả năng hoàn tác."
+
+msgid "One setting at a time. If connectivity fails, the modem will try to restore its previous setting. Keep backup access and do not reboot."
+msgstr "Mỗi lần đổi một mục. Nếu mất kết nối, hệ thống sẽ thử khôi phục giá trị cũ. Giữ đường dự phòng và không khởi động lại."
+
+msgid "Previous setting restored."
+msgstr "Đã khôi phục giá trị cũ."
+
+msgid "SIM traffic limit"
+msgstr "Hạn mức SIM"
+
+msgid "Select a cell or edit a band group first."
+msgstr "Hãy chọn ô hoặc đổi nhóm băng tần trước."
+
+msgid "Statistics warning only. Routing stays unchanged."
+msgstr "Chỉ cảnh báo trong thống kê. Không đổi định tuyến."
+
+msgid "Warning threshold"
+msgstr "Ngưỡng cảnh báo"
+
+msgid "Hide private data"
+msgstr "Ẩn thông tin cá nhân"
+
+msgid "Show private data"
+msgstr "Hiện thông tin cá nhân"
+
+msgid "Private data hidden. Close"
+msgstr "Thông tin cá nhân đã ẩn. Đóng"
+
+msgid "Could not apply the USB modem setting."
+msgstr "Không thể áp dụng cài đặt modem USB."
+
+msgid "Disable USB autosuspend for this modem"
+msgstr "Tắt tự động tạm ngưng USB cho modem này"
+
+msgid "Disable USB 2.0 link power management for this modem"
+msgstr "Tắt quản lý nguồn liên kết USB 2.0 cho modem này"
+
+msgid "Protect modem traffic from MediaTek HNAT"
+msgstr "Bảo vệ lưu lượng modem khỏi xung đột với MediaTek HNAT"
+
+msgid "Disables HNAT for the entire router while this modem is the primary IPv4 connection and listed by HNAT. Use if ping works but websites fail."
+msgstr "Tắt HNAT trên toàn bộ bộ định tuyến khi modem này là kết nối IPv4 chính và có trong danh sách HNAT. Dùng khi ping thành công nhưng không mở được trang web."
+
+msgid "No band changes. Empty rows keep their previous selection. To use only one network type, select it in Network mode."
+msgstr "Không có thay đổi băng tần. Các hàng trống giữ nguyên lựa chọn trước đó. Để chỉ dùng một loại mạng, hãy chọn loại đó trong Chế độ mạng."
+
+msgid "Clear the recipient field before sending to a group."
+msgstr "Xóa nội dung trường người nhận trước khi gửi cho nhóm."
+
+msgid "Send this SMS to all contacts (%d)?"
+msgstr "Gửi SMS này đến tất cả liên hệ (%d)?"
+
+msgid "Active"
+msgstr "Đang dùng"
+
+msgid "Backup in use"
+msgstr "Đang dùng đường dự phòng"
+
+msgid "Cell lock status temporarily unavailable"
+msgstr "Tạm thời chưa đọc được trạng thái khóa ô"
+
+msgid "Connection history"
+msgstr "Lịch sử kết nối"
+
+msgid "Connection restored"
+msgstr "Đã khôi phục kết nối"
+
+msgid "Current"
+msgstr "Hiện tại"
+
+msgid "Default route changed"
+msgstr "Tuyến mặc định đã thay đổi"
+
+msgid "Full access"
+msgstr "Truy cập đầy đủ"
+
+msgid "Limited access"
+msgstr "Truy cập hạn chế"
+
+msgid "Manually disabled"
+msgstr "Đã tắt thủ công"
+
+msgid "Multiple cell locks are read-only to preserve the full list."
+msgstr "Đã khóa nhiều ô. Chỉ có thể xem để giữ nguyên danh sách."
+
+msgid "No Internet"
+msgstr "Không có Internet"
+
+msgid "Preferred for full access"
+msgstr "Ưu tiên đường truy cập đầy đủ"
+
+msgid "Previous link disabled manually"
+msgstr "Đã tắt thủ công đường trước đó"
+
+msgid "Previous link failed"
+msgstr "Kiểm tra đường trước đó thất bại"
+
+msgid "Previous link lost"
+msgstr "Đã mất đường trước đó"
+
+msgid "Selected manually"
+msgstr "Đã chọn thủ công"
+
+msgid "Show more"
+msgstr "Xem thêm"
+
+msgid "Set limit"
+msgstr "Đặt hạn mức"
+
+msgid "Edit limit"
+msgstr "Sửa hạn mức"
+
+msgid "Remove limit"
+msgstr "Bỏ hạn mức"
+
+msgid "Monthly limit"
+msgstr "Hạn mức hằng tháng"
+
+msgid "1 h"
+msgstr "1 giờ"
+
+msgid "24 h"
+msgstr "24 giờ"

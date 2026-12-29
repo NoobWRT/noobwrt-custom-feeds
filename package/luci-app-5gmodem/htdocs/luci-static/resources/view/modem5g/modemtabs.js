@@ -6,6 +6,7 @@
 'require ui';
 'require view.modem5g.mutil as mutil';
 'require view.modem5g.workbench as workbench';
+'require view.modem5g.privacy as privacy';
 
 (function() {
 	if (/\/argon\//.test(document.querySelector('link[href*="cascade.css"]') ? document.querySelector('link[href*="cascade.css"]').href : '')) {
@@ -262,7 +263,8 @@ function applyEsimTabVisibility(tries) {
 		});
 }
 
-function applyGpsTabVisibility() {
+function applyGpsTabVisibility(attempt) {
+	attempt = attempt || 0;
 	if (L.env && L.env.standalone) { return Promise.resolve(); }
 	var key;
 	return L.resolveDefault(uci.load('5gmodem'))
@@ -273,10 +275,17 @@ function applyGpsTabVisibility() {
 			return L.resolveDefault(fs.exec('/usr/share/5gmodem/gps.sh', [ 'caps' ]), null);
 		})
 		.then(function(r) {
-			if (!r || r.code !== 0 || !r.stdout || key !== gpsSeenKey()) { return; }
+			if (!key || key !== gpsSeenKey()) { return; }
 			var st;
-			try { st = JSON.parse(r.stdout); } catch (e) { return; }
-			if (!st || st.pending || st.busy || (st.supported !== 0 && st.supported !== 1)) { return; }
+			try { if (r && r.code === 0) { st = JSON.parse(r.stdout); } } catch (e) {}
+			if (!st || st.pending || st.busy || (st.supported !== 0 && st.supported !== 1)) {
+				if (attempt < 5) {
+					window.setTimeout(function() {
+						if (key === gpsSeenKey()) { applyGpsTabVisibility(attempt + 1); }
+					}, 5000 + attempt * 3000);
+				}
+				return;
+			}
 			try {
 				var gv = String(st.supported);
 				localStorage.setItem(key, gv); localStorage.setItem(GPS_SEEN_BASE, gv);
@@ -530,7 +539,7 @@ function tabsBar(modems, active) {
 				'width': 16, 'height': 16, 'alt': '',
 				'title': m.operator || ''
 			}),
-			E('span', { 'class': 'modemtab-name' }, [ labels[i] ]),
+			E('span', { 'class': 'modemtab-name' + (m.alias ? ' tg-personal-only' : '') }, [ labels[i] ]),
 			E('span', {
 				'class': 'modemtab-edit',
 				'title': _('Rename'),
@@ -565,7 +574,15 @@ function pageFadeIn() {
 }
 
 return baseclass.extend({
-	API: 40228,
+	API: 40243,
+
+	serialLabel: function(m) {
+		if (!m) return '';
+		return E('span', {}, [
+			m.modem || '',
+			m.user_desc ? E('span', { 'class': 'tg-private-field' }, ' (' + m.user_desc + ')') : ''
+		]);
+	},
 	renderBar: function() {
 		pageFadeIn();
 		return loadModems().then(function(st) {

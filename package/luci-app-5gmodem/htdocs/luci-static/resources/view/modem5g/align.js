@@ -218,7 +218,7 @@ function collapsible(key, titleText, content, defOpen) {
 var pageModemPath = '';
 
 return view.extend({
-	load: function() { return fresh.check(40228, [ modemtabs, mutil ]); },
+	load: function() { return fresh.check(40243, [ modemtabs, mutil ]); },
 
 	render: function() {
 		loadCss();
@@ -277,7 +277,7 @@ return view.extend({
 		}
 		function stopAudio() { stopGeiger(); stopTone(); }
 		function speak(txt) {
-			if (!au.on || !window.speechSynthesis || au.vVoice === 0) return;
+			if (document.documentElement.classList.contains('tg-private') || !au.on || !window.speechSynthesis || au.vVoice === 0) return;
 			speechSynthesis.cancel();
 			var m = new SpeechSynthesisUtterance(txt); m.lang = 'ru-RU'; m.volume = au.vVoice; m.rate = 0.85;
 			speechSynthesis.speak(m);

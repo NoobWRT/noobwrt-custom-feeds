@@ -3,6 +3,11 @@ AT_LOCK_FD=8
 at_lock() {
 	[ -n "$1" ] || return 0
 	_al_key="${1##*/}"
+	case "$_al_key" in
+		ttyUSB*)
+			command -v tty_no_at >/dev/null || . /usr/share/5gmodem/noatports.sh
+			tty_no_at "$1" && return 1 ;;
+	esac
 	[ "$_AT_LOCK_HELD" = "$_al_key" ] && return 0
 	if [ -n "$_AT_LOCK_HELD" ]; then
 		logger -t 5gmodem "at_lock: refused - already holding '$_AT_LOCK_HELD', requested '$_al_key' (at_unlock first)"
@@ -13,6 +18,7 @@ at_lock() {
 	_al_f="$_al_d/5gmodem-at-$_al_key.lock"
 	eval "exec $AT_LOCK_FD>\"\$_al_f\"" 2>/dev/null || {
 		[ "${2:-}" = nowait ] && return 1
+		[ "$AT_REQUIRE_LOCK" = 1 ] && return 1
 		return 0
 	}
 	_al_max="${2:-10}"
@@ -39,7 +45,7 @@ at_lock() {
 	flock -u "$AT_LOCK_FD" 2>/dev/null
 	eval "exec $AT_LOCK_FD>&-" 2>/dev/null
 	logger -t 5gmodem "at_lock: port $1 busy for over ${_al_max}s"
-	command -v _at_recover >/dev/null 2>&1 && _at_recover "$1"
+	[ "$AT_REQUIRE_LOCK" = 1 ] || { command -v _at_recover >/dev/null 2>&1 && _at_recover "$1"; }
 	return 1
 }
 

@@ -84,3 +84,92 @@ profile_metrics() {
 $snapshot
 EOF
 }
+
+# Shared OEM IDs require the complete descriptor signature. FOX2 has
+# only one safe tty even during partial enumeration.
+_fox_descriptor() {
+	local c s p
+	read -r c < "$1/bInterfaceClass" && read -r s < "$1/bInterfaceSubClass" &&
+		read -r p < "$1/bInterfaceProtocol" && [ "$c/$s/$p" = "$2" ]
+}
+
+_fox_layout() {
+	local cfg base count
+	read -r cfg < "$1/bConfigurationValue" || return 1
+	base="$1/${1##*/}:$cfg"
+	if [ "$2" = FOX ]; then
+		read -r count < "$1/bNumInterfaces" && [ "$count" = 7 ] &&
+			_fox_descriptor "$base.4" ff/ff/60 && _fox_descriptor "$base.5" ff/ff/30 &&
+			_fox_descriptor "$base.6" ff/42/01 && _fox_descriptor "$base.2" ff/ff/40 || return 1
+	fi
+	if _fox_descriptor "$base.2" ff/ff/40; then echo CNADGDD; else echo DDDDDDD; fi
+}
+
+# One letter per USB interface, in bInterfaceNumber order. Never infer a
+# serial role from the tty suffix or from an alias to another modem parser.
+profile_at_layout() {
+	local usb="/sys/bus/usb/devices/$1" vid pid layout cfg count i=0 cls rest
+	case "$1" in ''|*[!0-9.-]*) return 1 ;; esac
+	read -r vid < "$usb/idVendor" || return 1
+	read -r pid < "$usb/idProduct" || return 1
+	layout=$(profile_get "usb/$vid$pid" at_layout)
+	case "$layout" in
+		FOX2) _fox_layout "$usb" FOX2 || echo DDDDDDD; return 0 ;;
+		FOX) _fox_layout "$usb" FOX; return $? ;;
+	esac
+	[ -n "$layout" ] || return 1
+	read -r cfg < "$usb/bConfigurationValue" || return 1
+	read -r count < "$usb/bNumInterfaces" || return 1
+	[ "$count" = "${#layout}" ] || return 1
+	rest=$layout
+	while [ -n "$rest" ]; do
+		read -r cls < "$usb/$1:$cfg.$i/bInterfaceClass" || return 1
+		case "${rest%"${rest#?}"}:$cls" in
+			C:02|C:e0|N:0a|[ADGMLQ]:ff|X:*) ;;
+			*) return 1 ;;
+		esac
+		rest=${rest#?}
+		i=$((i + 1))
+	done
+	printf '%s\n' "$layout"
+}
+
+profile_at_role() {
+	local node num layout="$2"
+	node=$(readlink -f "/sys/class/tty/${3##*/}/device") || return 1
+	[ -f "$node/bInterfaceNumber" ] || node=${node%/*}
+	[ "${node%/*}" = "$(readlink -f "/sys/bus/usb/devices/$1")" ] || return 1
+	read -r num < "$node/bInterfaceNumber" || return 1
+	case "$num" in 0[0-9]) num=${num#0} ;; *) return 1 ;; esac
+	while [ "$num" -gt 0 ]; do layout=${layout#?}; num=$((num - 1)); done
+	printf '%s\n' "${layout%"${layout#?}"}"
+}
+
+# Unknown layouts retain their original ordering. Never offer diagnostic,
+# GNSS or log channels to the automatic scanner on a recognised layout.
+profile_at_candidates() {
+	local path="$1" layout tty primary="" secondary=""
+	shift
+	layout=$(profile_at_layout "$path" 2>/dev/null) || { echo "$*"; return; }
+	for tty in "$@"; do
+		case "$(profile_at_role "$path" "$layout" "$tty" 2>/dev/null)" in
+			A) primary="$primary $tty" ;;
+			M) secondary="$secondary $tty" ;;
+		esac
+	done
+	echo "$primary$secondary"
+}
+
+profile_at_blocked() {
+	local layout
+	case "$2" in /dev/ttyUSB*) ;; *) return 1 ;; esac
+	layout=$(profile_at_layout "$1" 2>/dev/null) || return 1
+	case "$layout" in
+		CNADGDD|DDDDDDD)
+			[ "$(profile_at_role "$1" "$layout" "$2" 2>/dev/null)" != A ]; return $? ;;
+	esac
+	case "$(profile_at_role "$1" "$layout" "$2" 2>/dev/null)" in
+		D|G|L|Q) return 0 ;;
+	esac
+	return 1
+}

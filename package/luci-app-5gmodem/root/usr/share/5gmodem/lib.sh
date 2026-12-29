@@ -109,6 +109,13 @@ modem_generation() {
 	echo "$gen"
 }
 
+path_for_wdm() {
+	local d
+	d=$(readlink -f "/sys/class/usbmisc/$(basename "${1:-x}")/device" 2>/dev/null)
+	while [ -n "$d" ] && [ "$d" != "/" ] && [ ! -f "$d/idVendor" ]; do d=$(dirname "$d"); done
+	[ -f "$d/idVendor" ] && basename "$d"
+}
+
 usb_path_present() {
 	[ -n "$1" ] || return 1
 	[ -e "/sys/bus/usb/devices/$1" ] || [ -e "/sys/bus/pci/devices/${1##*/}" ] || soc_modem_node "$1" >/dev/null
@@ -435,7 +442,19 @@ usb_web_profile() {
 	IFS=, read -r row USB_WEB_MODE USB_WEB_API product <<EOF
 $info
 EOF
-	if [ -n "$product" ] && [ "$product" != "$2" ]; then
+	if [ -n "$product" ]; then
+		case "$2" in
+			""|*'/'*) ;;
+			*) case "/$product/" in
+				*"/$2/"*)
+					if [ "$USB_WEB_API:$2" = mm200:Android ]; then
+						USB_WEB_MODE=probe
+					else
+						[ "$row" != 1 ] || USB_WEB_EXACT=1
+					fi
+					return 0 ;;
+			esac ;;
+		esac
 		USB_WEB_MODE= USB_WEB_API= USB_WEB_ID=
 		return 1
 	fi
@@ -749,6 +768,10 @@ uptime_s() {
 bg_at_off() {
 	_bao_p="${1:-$(uci -q get 5gmodem.@5gmodem[0].active_modem)}"
 	[ -n "$_bao_p" ] || return 1
+	case "$_bao_p" in
+		*.remoteproc)
+			bam_qmi_port "$_bao_p" "$(uci -q get "5gmodem.$(secname "$_bao_p").network")" >/dev/null && return 0 ;;
+	esac
 	[ "$(uci -q get "5gmodem.$(secname "$_bao_p").no_at" 2>/dev/null)" = "1" ]
 }
 
@@ -849,6 +872,51 @@ ucinet_has() {
 		esac
 	fi
 	uci -q get "network.$1" >/dev/null 2>&1
+}
+
+# A previous USB slot can still point at an interface now used by another
+# modem. Keep one owner for recovery, session checks and priority cards.
+uplink_modem_map() {
+	_uci5g_dump | sed -n "s/^5gmodem\.\(m_[^.]*\)\.network='\?\([^']*\)'\?\$/\2=\1/p" | tr '\n' ' '
+}
+
+uplink_modem_owner() {
+	local net="$1" entries="$2" present="$3" item sec path identity expected port
+	local best=-1 score winner="" live="" any_live="" winner_live=""
+	[ -n "$net" ] || return 1
+	expected=$(ucinet_get "$net" modem_imei)
+	port=$(ucinet_get "$net" modem_path)
+	[ -n "$port" ] || port=$(ucinet_get "$net" usbpath)
+	for item in $entries; do
+		[ "${item%%=*}" = "$net" ] || continue
+		sec=${item#*=}
+		path=$(uci5g_get "$sec" path)
+		[ -n "$path" ] && [ "$(uci5g_get "$sec" parked)" != 1 ] || continue
+		live=""
+		if [ -n "$present" ]; then
+			case "$present" in *" $path "*) live=1 ;; esac
+		elif usb_path_present "$path"; then live=1; fi
+		[ -z "$live" ] || any_live=1
+		score=0
+		if [ -n "$expected" ]; then
+			identity=$(uci5g_get "$sec" imei)
+			[ -z "$identity" ] || [ "$identity" = "$expected" ] || continue
+			[ -z "$identity" ] || score=2
+		fi
+		if [ -n "$port" ]; then
+			if [ "$port" = "$path" ]; then score=$((score + 1))
+			elif [ "$score" = 0 ] || usb_path_present "$port"; then continue
+			fi
+		fi
+		[ -z "$live" ] || score=$((score + 4))
+		if [ "$score" -gt "$best" ]; then
+			best=$score; winner=$sec; winner_live=$live
+		elif [ "$score" = "$best" ]; then winner=""
+		fi
+	done
+	# Only a unique missing device may use the existing USB power fallback.
+	[ -n "$winner" ] && [ "$winner_live" = "$any_live" ] || return 1
+	printf '%s\n' "$winner"
 }
 
 sec_for_iface() {
@@ -990,23 +1058,37 @@ remote_tele() {
 # that state; empty when it is not (another proto, peerdns=0, DNS present, link down).
 mbim_lost_dns() {
 	_mld_if="$1"
-	[ -n "$_mld_if" ] || return 1
+	case "$_mld_if" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+	_mld_c="/tmp/5gmodem/mbimdns.$_mld_if"
 	[ "$(uci -q get "network.$_mld_if.proto")" = mbim ] || return 1
 	[ "$(uci -q get "network.$_mld_if.peerdns")" = 0 ] && return 1
+	_mld_gen=$(cat "$_mld_c.session" 2>/dev/null)
 	_mld_st=$(ubus call "network.interface.$_mld_if" status 2>/dev/null) || return 1
 	case "$_mld_st" in *'"up": true'*) ;; *) return 1 ;; esac
-	_mld_key=""
+	# Use the same ownership rules as priorities and recovery. A stale
+	# section may still point at an interface now used by a second modem.
+	_mld_sec=$(uplink_modem_owner "$_mld_if" "$(uplink_modem_map)") || _mld_sec=""
+	_mld_node=$(uci -q get "network.$_mld_if.device")
+	_mld_path=$(uci -q get "network.$_mld_if.modem_path")
+	_mld_key="v2:$_mld_gen:$_mld_sec:$_mld_node:$_mld_path"
+	_mld_ip=-
 	for _mld_n in "$_mld_if" "${_mld_if}_4" "${_mld_if}_6"; do
-		[ "$_mld_n" = "$_mld_if" ] || _mld_st=$(ubus call "network.interface.$_mld_n" status 2>/dev/null) || continue
+		if [ "$_mld_n" != "$_mld_if" ]; then
+			_mld_st=$(ubus call "network.interface.$_mld_n" status 2>/dev/null) || continue
+			[ -z "$(uci -q get "network.$_mld_n.proto")" ] || continue
+		fi
 		[ -n "$(printf '%s' "$_mld_st" | jsonfilter -e '@["dns-server"][*]' 2>/dev/null)" ] && return 1
-		[ "$_mld_n" = "${_mld_if}_4" ] && _mld_key=$(printf '%s' "$_mld_st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+		_mld_v4=$(printf '%s' "$_mld_st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+		_mld_v6=$(printf '%s' "$_mld_st" | jsonfilter -e '@["ipv6-address"][0].address' 2>/dev/null)
+		[ -z "$_mld_v4" ] || _mld_ip="$_mld_v4"
+		_mld_key="$_mld_key/$_mld_n:$_mld_v4:$_mld_v6"
 	done
-	[ -n "$_mld_key" ] || _mld_key=-
-	# one lookup per connection: the cache is keyed by the address the modem gave
-	_mld_c="/tmp/5gmodem/mbimdns.$_mld_if"
-	if [ -s "$_mld_c" ]; then
+	# No ifup stamp yet (e.g. first install on a running router): do not
+	# reuse a previous lease just because its address happens to match.
+	if [ -n "$_mld_gen" ] && [ -s "$_mld_c" ]; then
 		read -r _mld_ck _mld_cv < "$_mld_c"
 		if [ "$_mld_ck" = "$_mld_key" ] && [ -n "$_mld_cv" ] && [ "$_mld_cv" != - ]; then
+			[ "$(cat "$_mld_c.session" 2>/dev/null)" = "$_mld_gen" ] || return 1
 			printf '%s' "$_mld_cv"
 			return 0
 		fi
@@ -1016,9 +1098,20 @@ mbim_lost_dns() {
 		| awk '/mbim\[[0-9]+\] Setting up/ { n = "" } /ipv[46]dnsserver:/ { n = n " " $NF } END { print n }')
 	if [ -z "$(printf '%s' "$_mld_ns" | tr -d ' ')" ]; then
 		# log rotated or disabled: ask the modem (the cdc-wdm node belongs to umbim, AT does not)
-		_mld_at=$(uci -q get "5gmodem.$(sec_for_iface "$_mld_if").at_port")
+		[ -n "$_mld_sec" ] && [ "$(uci -q get "5gmodem.$_mld_sec.no_at")" != 1 ] || return 1
+		_mld_at=$(uci -q get "5gmodem.$_mld_sec.at_port")
+		_mld_owner=$(uci -q get "5gmodem.$_mld_sec.path")
+		if [ -n "$_mld_path" ] && [ -n "$_mld_owner" ] && [ "$_mld_owner" != "$_mld_path" ]; then return 1; fi
+		_mld_owner=${_mld_path:-$_mld_owner}
+		# A disappearing tty can reappear under a different USB parent.
+		local AT_PORT_INSTANCE="" AT_REQUIRE_LOCK=1
+		case "$_mld_at" in
+			/dev/ttyUSB*|/dev/ttyACM*)
+				AT_PORT_INSTANCE=$(ls -i "$_mld_at" 2>/dev/null) || return 1
+				[ -z "$_mld_owner" ] || [ "$(tty_usbpath "$_mld_at")" = "$_mld_owner" ] || return 1 ;;
+		esac
 		[ -n "$_mld_at" ] && _mld_ns=$(at_query "$_mld_at" 'AT+CGCONTRDP' 6 2>/dev/null \
-			| awk -F, -v ip="$_mld_key" '/^\+CGCONTRDP:/ {
+			| awk -F, -v ip="$_mld_ip" '/^\+CGCONTRDP:/ {
 				gsub(/"/, ""); s = $6 " " $7
 				if (ip != "-" && index($4, ip ".") != 1) { if (any == "") any = s; next }
 				print s; found = 1; exit }
@@ -1038,7 +1131,12 @@ mbim_lost_dns() {
 	# Cache successful lookups only so the child ifup or next watchdog round can retry.
 	[ -n "$_mld_v" ] || return 1
 	mkdir -p /tmp/5gmodem
-	printf '%s %s\n' "$_mld_key" "$_mld_v" > "$_mld_c"
+	[ "$(cat "$_mld_c.session" 2>/dev/null)" = "$_mld_gen" ] || return 1
+	if [ -n "$_mld_gen" ]; then
+		_mld_tmp=$(mktemp "$_mld_c.XXXXXX") && {
+			printf '%s %s\n' "$_mld_key" "$_mld_v" > "$_mld_tmp" && mv "$_mld_tmp" "$_mld_c" || rm -f "$_mld_tmp"
+		}
+	fi
 	printf '%s' "$_mld_v"
 }
 
@@ -1054,21 +1152,40 @@ mbim_dns_fix() {
 _mbim_dns_fix_l() {
 	_mdf_f=/tmp/resolv.conf.d/resolv.conf.auto
 	# netifd can leave the file absent when all interfaces lack DNS.
-	if [ -s "$_mdf_f" ] && awk -v iface="$1" '
-		$1 == "#" && $2 == "Interface" { match_iface = ($3 == iface || $3 == iface "_4" || $3 == iface "_6") }
+	[ "$(ucinet_get "$1" proto)" = mbim ] || return 1
+	_mdf_v4="${1}_4"
+	_mdf_v6="${1}_6"
+	[ -z "$(ucinet_get "$_mdf_v4" proto)" ] || _mdf_v4=$1
+	[ -z "$(ucinet_get "$_mdf_v6" proto)" ] || _mdf_v6=$1
+	if [ -s "$_mdf_f" ] && awk -v iface="$1" -v v4="$_mdf_v4" -v v6="$_mdf_v6" '
+		$1 == "#" && $2 == "Interface" { match_iface = ($3 == iface || $3 == v4 || $3 == v6) }
 		match_iface && $1 == "nameserver" && NF >= 2 { found = 1; exit }
 		END { exit !found }' "$_mdf_f"; then
 		return 0
 	fi
 	_mdf_ns=$(mbim_lost_dns "$1") || return 1
 	mkdir -p "${_mdf_f%/*}" || return 1
-	{ printf '# Interface %s_4\n' "$1"; printf 'nameserver %s\n' $_mdf_ns; } >> "$_mdf_f" 2>/dev/null || return 1
+	{ printf '# Interface %s\n' "$_mdf_v4"; printf 'nameserver %s\n' $_mdf_ns; } >> "$_mdf_f" 2>/dev/null || return 1
 	killall -HUP dnsmasq 2>/dev/null
 	_mdf_m="/tmp/5gmodem/mbimdns.$1.logged"
 	if [ "$(cat "$_mdf_m" 2>/dev/null)" != "$_mdf_ns" ]; then
 		logger -t 5gmodem "$1: mbim.sh of this firmware left the link without DNS - using the servers the modem reported: $_mdf_ns"
 		printf '%s' "$_mdf_ns" > "$_mdf_m"
 	fi
+	return 0
+}
+
+# sessionwatch and hotplug can observe the same failed MM disconnect as
+# health.sh. Respect its outage budget even outside the watchdog process.
+_mm_reset_allowed() {
+	local dir=/tmp/5gmodem/health f status failures
+	[ -d "$dir" ] || return 0
+	[ ! -f "$dir/.hard_$1" ] || return 1
+	for f in "$dir"/*; do
+		[ -f "$f" ] && read -r status failures _ < "$f" || continue
+		[ "$status" != up ] || return 1
+		[ "$f" != "$dir/$1" ] || [ "$status:$failures" != down:0 ] || return 1
+	done
 	return 0
 }
 
@@ -1079,6 +1196,7 @@ mm_ghost_bearer() {
 	case "$_gb_st" in *'"up": true'*|*'"pending": true'*) return 1 ;; esac
 	case "$_gb_st" in *'"DISCONNECT_FAILED"'*) ;; *) return 1 ;; esac
 	[ "$(mmcli -m "$2" -K 2>/dev/null | sed -n 's/^modem\.generic\.state *: *//p' | head -1)" = connected ] || return 1
+	_mm_reset_allowed "$1" || return 1
 	_gb_f="/tmp/5gmodem/mmghost.$1"
 	_gb_now=$(uptime_s)
 	_gb_t=$(cat "$_gb_f" 2>/dev/null)
@@ -1086,6 +1204,9 @@ mm_ghost_bearer() {
 	[ "$_gb_t" -gt 0 ] && [ "$_gb_now" -ge "$_gb_t" ] && [ $((_gb_now - _gb_t)) -lt 600 ] && return 2
 	mkdir -p /tmp/5gmodem
 	printf '%s\n' "$_gb_now" > "$_gb_f"
+	if [ -d /tmp/5gmodem/health ]; then
+		( set -C; : > "/tmp/5gmodem/health/.hard_$1" ) 2>/dev/null || return 2
+	fi
 	_gb_at=$(uci -q get "5gmodem.$(sec_for_iface "$1").at_port")
 	logger -t 5gmodem "$1: ModemManager is stuck in 'connected' with a bearer the modem refuses to disconnect - resetting the modem"
 	(
@@ -1160,6 +1281,13 @@ opname_by_apn() {
 	return 1
 }
 
+model_text_ok() {
+	[ "${#1}" -le 128 ] && [ -n "$1" ] || return 1
+	case "$1" in *'�'*|*'
+'*) return 1 ;; esac
+	! printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'
+}
+
 _model_sane() {
 	case "$1" in
 		AT+*|AT^*|AT$*|at+*|at^*) return 1 ;;
@@ -1205,7 +1333,12 @@ _model_vendor_ok() {
 	[ -n "$_mv_want" ] || return 0
 	_mv_syn="$_mv_want"
 	case "$_mv_want" in
-		cinterion) _mv_syn="cinterion thales gemalto" ;;
+		cinterion)
+			_mv_syn="cinterion thales gemalto"
+			# Allow OEM labels without accepting a name from an unrelated port.
+			case "$(profile_get "$2" at_layout)" in
+				FOX|FOX2) _mv_syn="$_mv_syn dell foxconn" ;;
+			esac ;;
 	esac
 	_mv_low=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
 	for _mv_a in $_mv_syn; do
@@ -1308,6 +1441,9 @@ poll_send_settle() {
 
 drop_dial_port() {
 	_ddp_p="$1"; shift
+	if command -v profile_at_candidates >/dev/null 2>&1; then
+		set -- $(profile_at_candidates "$_ddp_p" "$@")
+	fi
 	_ddp_skip=$(dial_port_for_path "$_ddp_p")
 	_ddp_out=""
 	for _ddp_t in "$@"; do
@@ -1315,7 +1451,12 @@ drop_dial_port() {
 		tty_poll_unsafe "$_ddp_t" && continue
 		_ddp_out="$_ddp_out $_ddp_t"
 	done
-	[ -n "$_ddp_out" ] || { printf '%s\n' "$*"; return 0; }
+	if [ -z "$_ddp_out" ]; then
+		# Never give the serial dialer back to a scanner on a known layout.
+		[ -n "$_ddp_skip" ] && profile_at_layout "$_ddp_p" >/dev/null 2>&1 && return 0
+		printf '%s\n' "$*"
+		return 0
+	fi
 	printf '%s\n' "${_ddp_out# }"
 }
 
@@ -1330,6 +1471,17 @@ mmk_imei() {
 	case "${#_mki_v}" in 14|15|16) echo "$_mki_v"; return 0 ;; esac
 	_mki_v=$(mmk_val "$1" 'modem\.generic\.equipment-identifier' | tr -cd '0-9')
 	case "${#_mki_v}" in 14|15|16) echo "$_mki_v"; return 0 ;; esac
+	return 1
+}
+
+mm_auto_allowed() {
+	local flag
+	for flag in disabled modem_stale modem_parked modem_swapped; do
+		[ "$2" = returning ] && [ "$flag" = modem_swapped ] && continue
+		case "$(ucinet_get "$1" "$flag")" in 1|true|yes|on) return 1 ;; esac
+	done
+	case "$2" in manual|returning) return 0 ;; esac
+	case "$(ucinet_get "$1" auto)" in ''|1|true|yes|on) return 0 ;; esac
 	return 1
 }
 
@@ -1502,7 +1654,59 @@ _qmi_target_iface() {
 	printf '%s' "$_qti"
 }
 
+# Direct QMI has no per-reader receive queue. Only the MSM8916 GPS and
+# band clients opt in, under qmicli_p's per-port lock. Recheck ownership
+# after waiting for the lock, including the final direct invocation.
+bam_qmi_port() {
+	local path="$1" iface="$2" dev node
+	case "$path" in *.remoteproc) ;; *) return 1 ;; esac
+	[ -n "$iface" ] && [ "$(uci -q get "network.$iface.proto")" = qmiraw ] &&
+		[ "$(uci -q get "network.$iface.modem_path")" = "$path" ] &&
+		[ "$(soc_modem_vidpid)" = 05c6:8916 ] || return 1
+	dev=$(uci -q get "network.$iface.device")
+	case "$dev" in /dev/wwan*qmi*) ;; *) return 1 ;; esac
+	node=$(soc_modem_node "$path") || return 1
+	case "$(readlink -f "/sys/class/wwan/${dev##*/}/device")" in
+		"$node"/wwan/*) [ -c "$dev" ] && printf '%s\n' "$dev" ;;
+		*) return 1 ;;
+	esac
+}
+
+_msm8916_qmi_free() {
+	local path="$QMI_TARGET_PATH" dev="$_QMI8916_PORT" iface node status ids id ports owner
+	case "$path" in *.remoteproc) ;; *) return 1 ;; esac
+	printf '%s\n' "$dev" | grep -Eq '^/dev/wwan[0-9]+qmi[0-9]+$' || return 1
+	[ -c "$dev" ] && [ "$(soc_modem_vidpid)" = 05c6:8916 ] || return 1
+	node=$(soc_modem_node "$path") || return 1
+	[ -n "$node" ] || return 1
+	case "$(readlink -f "/sys/class/wwan/${dev##*/}/device")" in "$node"|"$node"/*) ;; *) return 1 ;; esac
+	iface=$(uci -q get "5gmodem.$(secname "$path").network") || return 1
+	[ -n "$iface" ] && [ "$iface" = "$(_qmi_target_iface)" ] || return 1
+	case "$(uci -q get "network.$iface.proto")" in qmi|qmiraw) ;; *) return 1 ;; esac
+		[ "$(uci -q get "network.$iface.device")" = "$dev" ] || return 1
+	status=$(ubus call "network.interface.$iface" status 2>/dev/null) || return 1
+	[ "$(jsonfilter -s "$status" -e '@.pending' 2>/dev/null)" = false ] || return 1
+	if pidof ModemManager >/dev/null 2>&1; then
+		ids=$(mmcli -L 2>/dev/null) || return 1
+		for id in $(printf '%s\n' "$ids" | grep -oE '/Modem/[0-9]+' | cut -d/ -f3); do
+			ports=$(mmcli -m "$id" -K 2>/dev/null) || return 1
+			[ -n "$ports" ] || return 1
+			for owner in $(printf '%s\n' "$ports" | sed -n 's/^modem\.generic\.\(physdev\|device\) *: *//p'); do
+				mm_path_matches "$owner" "$path" && return 1
+			done
+			case "$ports" in *": ${dev##*/} ("*) return 1 ;; esac
+		done
+	fi
+	pgrep -f "uqmi .*$dev" >/dev/null 2>&1 && return 1
+	pgrep -f "umbim .*$dev" >/dev/null 2>&1 && return 1
+	return 0
+}
+
 qmi_channel_free() {
+	if [ -n "$_QMI8916_PORT" ]; then
+		_msm8916_qmi_free
+		return
+	fi
 	_qcf_if=$(_qmi_target_iface)
 	[ -n "$_qcf_if" ] || return 0
 	proto_in direct "$(uci -q get "network.$_qcf_if.proto" 2>/dev/null)" || return 0
@@ -1601,6 +1805,7 @@ lt4220_qmi_read() (
 )
 
 qmicli_p() {
+	[ -z "$_QMI8916_PORT" ] || [ "$_QMI8916_PORT" = "$1" ] || return 1
 	command -v qmicli >/dev/null 2>&1 || return 1
 	command -v qmi_channel_free >/dev/null 2>&1 || return 1
 	qmi_channel_free || return 1
@@ -1631,7 +1836,7 @@ qmicli_p() {
 		sleep 1
 		_qp_i=$((_qp_i + 1))
 	done
-	if [ "$_qp_i" -gt 0 ] && ! qmi_channel_free; then
+	if [ "$_qp_i" -ge 15 ] || { [ "$_qp_i" -gt 0 ] && ! qmi_channel_free; }; then
 		{ exec 9>&-; } 2>/dev/null
 		return 1
 	fi
@@ -1650,7 +1855,11 @@ qmicli_p() {
 	proto_in direct "$_qp_proto" && [ -n "$_qp_direct" ] && _qp_skip=1
 	if [ -z "$_qp_skip" ]; then
 		_qp_w=20; [ -n "$_qp_direct" ] && _qp_w=6
-		qmicli -d "$_qp_dev" -p $_qp_mb "$@" > "$_qp_o" 2>/dev/null 7>&- 8>&- 9>&- &
+		if [ -n "$_qp_mb" ]; then
+			sh /usr/share/5gmodem/mbim-client.sh --qmi -p -d "$_qp_dev" "$_qp_mb" "$@" > "$_qp_o" 2>/dev/null 7>&- 8>&- 9>&- &
+		else
+			qmicli -d "$_qp_dev" -p "$@" > "$_qp_o" 2>/dev/null 7>&- 8>&- 9>&- &
+		fi
 		_qp_pid=$!
 		( exec >/dev/null 2>&1 7>&- 8>&- 9>&-; sleep "$_qp_w" & _qp_s=$!
 		  trap 'kill $_qp_s 2>/dev/null; exit' TERM; wait $_qp_s; kill -9 "$_qp_pid" 2>/dev/null ) </dev/null &
@@ -1773,6 +1982,7 @@ at_query() {
 	fi
 	[ -n "$AT_LOCK_FD" ] || . /usr/share/5gmodem/atlock.sh 2>/dev/null
 
+	[ "$AT_REQUIRE_LOCK" != 1 ] || command -v at_lock >/dev/null 2>&1 || return 2
 	_aq_mine=0
 	if command -v at_lock >/dev/null 2>&1 \
 	   && [ "$_AT_LOCK_HELD" != "${_aq_p##*/}" ]; then
@@ -1783,6 +1993,11 @@ at_query() {
 		fi
 	fi
 
+	if [ -n "$AT_PORT_INSTANCE" ] && [ "$(ls -i "$_aq_p" 2>/dev/null)" != "$AT_PORT_INSTANCE" ]; then
+		[ "$_aq_mine" != 1 ] || at_unlock
+		echo "unknown port" >&2
+		return 1
+	fi
 	_aq_o=$(mktemp /tmp/5gmodem/atq.XXXXXX 2>/dev/null) || _aq_o="/tmp/5gmodem/atq.$$.$(date +%s)"
 	sleep_tick_init
 	if [ "$_TICKS_PER_SEC" = 1 ]; then
@@ -2321,7 +2536,7 @@ route_add_default() {
 		case "$_rad_e" in *"File exists"*) ;; *) break ;; esac
 		_rad_x=$(ip "$_rad_f" route show default $_rad_t 2>/dev/null \
 			| grep -v '^default from ' \
-			| grep -E " dev $_rad_d( |$)" \
+			| awk -v d="$_rad_d" 'index($0 " ", " dev " d " ")' \
 			| grep -E " metric $_rad_mx( |$)")
 		if [ -n "$_rad_gw" ]; then
 			printf '%s\n' "$_rad_x" | grep -Fq " via $_rad_gw " && { RAD_METRIC=$_rad_mx; return 0; }
@@ -2355,7 +2570,7 @@ uplink_nets() {
 	local zone members="" nets="" n
 	zone=$(uci show firewall 2>/dev/null | sed -n "s/^firewall\\.\\([^.]*\\)\\.name='wan'\$/\\1/p" | head -1)
 	[ -z "$zone" ] || members=$(uci -q get "firewall.$zone.network")
-	for n in $members $(extra_uplink_nets "$members"); do
+	for n in $members $(extra_uplink_nets "$members" "$1"); do
 		case "$n" in *_4|*_6) n=$(uplink_policy_net "$n") ;; esac
 		case " $nets " in *" $n "*) continue ;; esac
 		nets="${nets:+$nets }$n"
@@ -2365,7 +2580,8 @@ uplink_nets() {
 
 extra_uplink_nets() {
 	_eu_wan=" $1 "
-	_eu_dump=$(ubus call network.interface dump 2>/dev/null)
+	_eu_dump="$2"
+	[ -n "$_eu_dump" ] || _eu_dump=$(ubus call network.interface dump 2>/dev/null)
 	[ -n "$_eu_dump" ] || return 0
 	ip -4 route show default 2>/dev/null \
 		| sed -n 's/.* dev \([^ ]*\).*/\1/p' | sort -u | while read -r _eu_dev; do

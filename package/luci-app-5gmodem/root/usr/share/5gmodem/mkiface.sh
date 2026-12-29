@@ -198,17 +198,6 @@ kernel_proto_prepare() {
 	return 1
 }
 
-mm_restart_safe() {
-	if pgrep -f ModemManager >/dev/null 2>&1; then
-		/etc/init.d/modemmanager stop >/dev/null 2>&1
-		_n=0
-		while pgrep -f ModemManager >/dev/null 2>&1 && [ "$_n" -lt 15 ]; do
-			sleep 1; _n=$((_n + 1))
-		done
-	fi
-	/etc/init.d/modemmanager start >/dev/null 2>&1
-}
-
 AMP=${MODEM_PATH:-$(uci -q get 5gmodem.@5gmodem[0].active_modem)}
 if [ -n "$AMP" ] && fg360_native "$AMP"; then
 	IF=$(fg360_native_iface "$AMP")
@@ -370,6 +359,7 @@ if [ -n "$AMP" ] && [ -z "$WANTWDM" ] && { [ "$REQ" = auto ] || [ "$REQ" = "" ] 
 					[ -e "$t" ] || continue
 					tt="/dev/$(basename "$t")"
 					[ "$tt" = "$METRIC_AT" ] && continue
+					profile_at_blocked "$AMP" "$tt" && continue
 					if [ -n "$_dp_gcom" ]; then
 						DEVPORT="$tt" gcom -s /etc/gcom/probeport.gcom >/dev/null 2>&1 || continue
 					elif [ "$DPMODE" = model ]; then
@@ -621,6 +611,21 @@ if [ -n "$_mki_dial" ] && proto_in direct "$PROTO"; then
 	fi
 fi
 
+# Stock uqmi expects USB. Only map an explicit direct choice on this SoC.
+_mki_bam=""
+case "$AMP:$PROTO" in
+	*.remoteproc:qmi|*.remoteproc:qmiraw)
+		if [ "$(soc_modem_vidpid)" = 05c6:8916 ]; then
+			DEV=$(/usr/share/5gmodem/modemswitch.sh wdm "$AMP")
+			case "$DEV" in /dev/wwan*qmi*) ;; *) json nomodem "$REQ" ""; exit 1 ;; esac
+			if ! command -v qmicli >/dev/null || [ ! -x /usr/share/5gmodem/bam-qmi.sh ]; then
+				json "Missing QMI tools" "$REQ" ""; exit 1
+			fi
+			_mki_bam=1
+			PROTO=qmiraw
+			MMEXCLARG=1
+		fi ;;
+esac
 _MM_WANT=0
 if [ "$PROTO" = "mbimp" ]; then
 	_mki_wdrv=$(basename "$(readlink -f "/sys/class/usbmisc/$(basename "${DEV:-none}")/device/driver" 2>/dev/null)" 2>/dev/null)
@@ -632,21 +637,14 @@ if [ "$PROTO" = "mbimp" ]; then
 fi
 [ "$PROTO" = "modemmanager" ] && _MM_WANT=1
 proto_in proxy "$PROTO" && [ -f /lib/netifd/proto/modemmanager.sh ] && _MM_WANT=1
-[ "$_MM_WANT" = "1" ] || /usr/share/5gmodem/mmneed.sh check 2>/dev/null | grep -q '"needed":1' && _MM_WANT=1
-if [ "$_MM_WANT" = "1" ]; then
-	/etc/init.d/modemmanager enable >/dev/null 2>&1
-	if ! pgrep -f ModemManager >/dev/null 2>&1; then
-		mm_restart_safe
-	elif [ "$PROTO" = "modemmanager" ] && ! mmcli -L 2>/dev/null | grep -q "/Modem/"; then
-		mm_restart_safe
-	fi
-elif [ -n "$_mki_dial" ] && proto_in direct "$PROTO"; then
-	: # The target was handed off above. Keep MM running for other devices.
-elif proto_in direct "$PROTO" || uci show network 2>/dev/null | grep -qE "\.proto='($(proto_re direct))'"; then
-	/etc/init.d/modemmanager stop >/dev/null 2>&1
-	/etc/init.d/modemmanager disable >/dev/null 2>&1
+# Direct MBIM through the proxy can run without MM on this layout.
+# Do not reinterpret the exclusion argument for existing MBIM+MM profiles.
+_mki_proxy_excluded=""
+if [ "$PROTO:$_mki_vp" = mbimp:1e2d:00b3 ] &&
+   [ "${MMEXCLARG:-$(uci -q get "5gmodem.$MSEC.mm_exclude")}" = 1 ]; then
+	_mki_proxy_excluded=1
+	_MM_WANT=0
 fi
-
 ATP=$(_mk_atport)
 
 if [ "$PROTO" = modemmanager ]; then
@@ -676,6 +674,22 @@ fi
 	exit 1
 }
 
+if [ "$_MM_WANT" = "1" ]; then
+	# Explicit setup precedes the UCI commit. Never restart a running
+	# daemon on an empty list: another modem may still be enumerating.
+	/etc/init.d/modemmanager enable >/dev/null 2>&1
+	pidof ModemManager >/dev/null 2>&1 || /etc/init.d/modemmanager start >/dev/null 2>&1
+fi
+# A switch from MM can make netifd dial immediately on reload. For
+# generic USB profiles release only the verified control port's owner.
+if [ -z "$_mki_bam" ] && [ -z "$_mki_dial" ] && proto_in direct "$PROTO" && [ "$MMEXCLARG" != 0 ] &&
+   [ -n "$AMP" ] && [ "$(path_for_wdm "$IDEV")" = "$AMP" ] &&
+   proto_in mm "$(uci -q get "network.$IF.proto")" && pidof ModemManager >/dev/null 2>&1 &&
+   ! /usr/share/5gmodem/mm-inhibit.sh handoff "$AMP" 7>&- 8>&- 9>&-; then
+	json "ModemManager has not released the control port" "$PROTO" "$DEV"
+	exit 1
+fi
+
 ctrl_devpath() { readlink -f "/sys/class/usbmisc/$(basename "${1:-}")/device" 2>/dev/null; }
 
 OLDAPN=$(uci -q get "network.$IF.apn")
@@ -695,11 +709,18 @@ OLDEPS_IPT=$(uci -q get "network.$IF.init_iptype")
 OLDEPS_AUTH=$(uci -q get "network.$IF.init_allowedauth")
 OLDEPS_USER=$(uci -q get "network.$IF.init_username")
 OLDEPS_PASS=$(uci -q get "network.$IF.init_password")
+if [ -n "$_mki_bam" ]; then
+	case "${PDPARG:-${OLDPDP:-ipv4}}:${OLDAUTH:-none}:$OLDUSER:$OLDPASS:$(uci -q get "network.$IF.pincode")" in
+		ipv4:none:::|IPV4:none:::) ;;
+		*) json "BAM-DMUX requires IPv4 without authentication or SIM PIN" "$REQ" "$DEV"; exit 1 ;;
+	esac
+fi
 _mk_guard_if "$IF"
 _mk_reset_transport "$IF" "$PROTO"
 uci set "network.$IF.proto=$PROTO"
 [ -f "/lib/netifd/proto/$PROTO.sh" ] || logger -t 5gmodem "mkiface: protocol $PROTO has no handler on this router (/lib/netifd/proto/$PROTO.sh is missing) - the interface will not come up until its package is installed (mbim: umbim, qmi: uqmi)"
 uci set "network.$IF.device=$IDEV"
+[ -z "$_mki_bam" ] || uci set "network.$IF.modem_path=$AMP"
 set_apn_opt "$IF" "$OLDAPN"
 case "$PROTO" in
 	modemmanager)
@@ -754,7 +775,7 @@ uci set "network.$IF.metric=${OLDMETRIC:-$(_def_metric)}"
 uci commit network
 
 _mk_set_owner() {
-	if proto_in mm "$PROTO"; then
+	if proto_in mm "$PROTO" && [ -z "$_mki_proxy_excluded" ]; then
 		uci -q set "5gmodem.$MSEC.mm_exclude=0"
 	else
 		case "$MMEXCLARG" in
@@ -763,7 +784,7 @@ _mk_set_owner() {
 		esac
 	fi
 	uci -q commit 5gmodem
-	if proto_in mm "$PROTO" && [ -n "$AMP" ]; then
+	if proto_in mm "$PROTO" && [ -z "$_mki_proxy_excluded" ] && [ -n "$AMP" ]; then
 		_mki_ipf="/var/run/5gmodem-mm-inhibit/$AMP.pid"
 		[ -f "$_mki_ipf" ] && { kill "$(cat "$_mki_ipf" 2>/dev/null)" 2>/dev/null; rm -f "$_mki_ipf"; }
 	fi
@@ -771,7 +792,8 @@ _mk_set_owner() {
 }
 
 _mki_owner_set=""
-if [ -n "$_mki_dial" ] && [ -n "$MSEC" ] && uci -q get "5gmodem.$MSEC" >/dev/null 2>&1; then
+if { [ -n "$_mki_dial" ] || proto_in mm "$PROTO" || proto_in direct "$PROTO"; } &&
+   [ -n "$MSEC" ] && uci -q get "5gmodem.$MSEC" >/dev/null 2>&1; then
 	_mk_set_owner
 fi
 
@@ -828,7 +850,7 @@ stamp_iface "$IF" "$AMP"
 uci -q commit 5gmodem
 
 if uci -q get 5gmodem.sms >/dev/null 2>&1; then
-	if proto_in mm "$PROTO"; then
+	if proto_in mm "$PROTO" && [ -z "$_mki_proxy_excluded" ]; then
 		uci -q set "5gmodem.sms.sms_via_mm=1"
 		uci -q set "5gmodem.sms.ussd_via_mm=1"
 	else

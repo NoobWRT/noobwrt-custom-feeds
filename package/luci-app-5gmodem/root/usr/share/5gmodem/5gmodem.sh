@@ -224,6 +224,7 @@ getdevicevendorproduct() {
 RES="/usr/share/5gmodem"
 
 . "$RES/lib.sh"
+. "$RES/noatports.sh"
 
 _active_path() { uci -q get 5gmodem.@5gmodem[0].active_modem 2>/dev/null; }
 
@@ -345,6 +346,25 @@ _take_lock() {
 	return 1
 }
 
+# A recycled USB path or an address shared by two sticks is not an identity.
+_hl_instance() {
+	local n
+	n=-
+	if [ -r "/sys/bus/usb/devices/$_POLL_AM/devnum" ]; then
+		read -r n < "/sys/bus/usb/devices/$_POLL_AM/devnum" || return 1
+	fi
+	printf '%s:%s:%s' "$_POLL_AM" "$n" "$(uci -q get "5gmodem.$_hl_sec.network")"
+}
+
+_hl_fresh() {
+	local t owner age
+	[ -s "$_hl_cache" ] && [ -f "$_hl_cache.t" ] && read -r t owner < "$_hl_cache.t" || return 1
+	case "$t" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$owner" = "$_hl_owner" ] || return 1
+	age=$(( $(uptime_s) - t ))
+	[ "$age" -ge 0 ] && [ "$age" -lt "$1" ] && cat "$_hl_cache"
+}
+
 _hl_sec=$(secname "$_POLL_AM")
 export QMI_TARGET_PATH="$_POLL_AM"
 _hl_at=$(uci -q get "5gmodem.$_hl_sec.at_port")
@@ -439,7 +459,8 @@ if [ "$1" = "peek" ]; then
 		exit 0
 	fi
 	if [ "$_hl_kind" = "hilink" ] && [ -z "$_hl_at" ]; then
-		[ -s "/tmp/5gmodem/hilink_metrics_$_MKEY" ] && cat "/tmp/5gmodem/hilink_metrics_$_MKEY" || echo '{}'
+		_hl_cache="/tmp/5gmodem/hilink_metrics_$_MKEY"
+		_hl_owner=$(_hl_instance) && _hl_fresh 120 || echo '{}'
 		exit 0
 	fi
 	_age=$(_snapshot_age) && { serve_cache "$_age"; exit 0; }
@@ -727,13 +748,27 @@ if [ "$_hl_kind" = "hilink" ] && [ -z "$_hl_at" ]; then
 	_hl_cache="/tmp/5gmodem/hilink_metrics_$_MKEY"
 	_hl_ttl="${2:-5}"
 	case "$_hl_ttl" in ''|*[!0-9]*) _hl_ttl=5 ;; esac
-	_hl_t=$(cat "$_hl_cache.t" 2>/dev/null)
-	case "$_hl_t" in ''|*[!0-9]*) _hl_t=0 ;; esac
-	if [ -s "$_hl_cache" ] && [ -z "$(find "$_hl_cache" -mmin +1 2>/dev/null)" ] 	   && [ "$(( $(uptime_s) - _hl_t ))" -lt "$_hl_ttl" ]; then
-		cat "$_hl_cache"
-		exit 0
-	fi
-	_hl_out=$("$RES/hilink.sh" json "$_POLL_AM" 2>/dev/null)
+	_hl_owner=$(_hl_instance) || { echo '{}'; exit 0; }
+	_hl_fresh "$_hl_ttl" && exit 0
+	# Serialize only collection for this modem. Never unlink the lock on hotplug.
+	exec 6>"/tmp/5gmodem/hl_read_$_MKEY.lock"
+	_hl_wait=0
+	while ! flock -n 6; do
+		[ "$_hl_wait" -lt 5 ] || { _hl_fresh 30 || echo '{}'; exit 0; }
+		sleep 1
+		_hl_wait=$((_hl_wait + 1))
+		[ "$(_hl_instance)" = "$_hl_owner" ] || { echo '{}'; exit 0; }
+		_hl_fresh "$_hl_ttl" && exit 0
+	done
+	[ "$(_hl_instance)" = "$_hl_owner" ] || { echo '{}'; exit 0; }
+	_hl_fresh "$_hl_ttl" && exit 0
+	_hl_out=$("$RES/hilink.sh" json "$_POLL_AM" 6>&- 2>/dev/null) || _hl_out=""
+	[ "$(_hl_instance)" = "$_hl_owner" ] || { echo '{}'; exit 0; }
+	case "$_hl_out" in
+		'{}'|*'"error":'*) _hl_out="" ;;
+		'{'*'}') printf '%s' "$_hl_out" | jsonfilter -e '@' >/dev/null 2>&1 || _hl_out="" ;;
+		*) _hl_out="" ;;
+	esac
 	case "$_hl_out" in
 		'{'*)
 			case "$_hl_out" in
@@ -749,15 +784,16 @@ if [ "$_hl_kind" = "hilink" ] && [ -z "$_hl_at" ]; then
 					[ -n "$_hl_x" ] && _hl_out="{\"rx\":\"${_hl_x%%|*}\",\"tx\":\"${_hl_x##*|}\",$_hl_ifj${_hl_out#\{}"
 					;;
 			esac
-			printf '%s\n' "$_hl_out" > "$_hl_cache.tmp" && mv "$_hl_cache.tmp" "$_hl_cache"
-			cut -d. -f1 /proc/uptime > "$_hl_cache.t.tmp" && mv "$_hl_cache.t.tmp" "$_hl_cache.t"
+			if printf '%s\n' "$_hl_out" > "$_hl_cache.tmp.$$" && mv "$_hl_cache.tmp.$$" "$_hl_cache"; then
+				printf '%s %s\n' "$(uptime_s)" "$_hl_owner" > "$_hl_cache.t.tmp.$$" && mv "$_hl_cache.t.tmp.$$" "$_hl_cache.t"
+			fi
 			# The snapshot that telemetry, sessionwatch and local screens read
 			# (metrics_<key>.json + .stamp) was never written for web-API sticks, so
 			# their band, levels, IP and APN never reached tele.json.
 			case "$_hl_out" in *'"iface":'*) _hl_sj="$_hl_out" ;;
 				*) _hl_sj="{\"iface\":\"$(uci -q get "5gmodem.$_hl_sec.network")\",${_hl_out#\{}" ;;
 			esac
-			printf '%s\n' "$_hl_sj" > "$CACHE.h$$" && mv "$CACHE.h$$" "$CACHE" && uptime_s > "$STAMP"
+			printf '%s\n' "$_hl_sj" > "$CACHE.h$$" && mv "$CACHE.h$$" "$CACHE" && uptime_s > "$STAMP.h$$" && mv "$STAMP.h$$" "$STAMP"
 			printf '%s\n' "$_hl_out"
 			_hl_on=$(printf '%s' "$_hl_out" | jsonfilter -e '@.operator_name' 2>/dev/null)
 			_hl_oi=$(uci -q get "5gmodem.$_hl_sec.network")
@@ -773,12 +809,7 @@ if [ "$_hl_kind" = "hilink" ] && [ -z "$_hl_at" ]; then
 			fi
 			;;
 		*)
-			_hl_a=$(( $(uptime_s) - _hl_t ))
-			if [ -s "$_hl_cache" ] && [ "$_hl_a" -lt 30 ] 2>/dev/null; then
-				cat "$_hl_cache"
-			else
-				echo "{\"error\":\"Device not found\",\"onbus\":\"$(_active_onbus)\"}"
-			fi
+			_hl_fresh 30 || echo "{\"error\":\"Device not found\",\"onbus\":\"$(_active_onbus)\"}"
 			;;
 	esac
 	exit 0
@@ -831,6 +862,13 @@ _SN_DEVICE_GEN=$(modem_generation "$_POLL_AM")
 
 # Respect the polled modem's setting before discovery or any serial lock.
 _hl_noat=$(uci -q get "5gmodem.$_hl_sec.no_at" 2>/dev/null)
+# Burst AT polling on the rpmsg data channels can crash the modem.
+_BAM_QMI=""
+case "$_POLL_AM" in
+	*.remoteproc)
+		_BAM_QMI=$(bam_qmi_port "$_POLL_AM" "$(uci -q get "5gmodem.$_hl_sec.network")")
+		[ -z "$_BAM_QMI" ] || _hl_noat=1 ;;
+esac
 if [ "$_hl_noat" = 1 ]; then
 	DEVICE=""
 elif [ -n "$_PINNED" ]; then
@@ -883,15 +921,29 @@ fi
 PORTOK="/tmp/5gmodem/portok_$_MKEY"
 _pok=""
 if [ -n "$DEVICE" ]; then
-	read -r _pok_port _pok_t 2>/dev/null < "$PORTOK"
+	read -r _pok_port _pok_t _pok_gen 2>/dev/null < "$PORTOK"
 	case "$_pok_t" in ''|*[!0-9]*) _pok_t="" ;; esac
-	if [ "$_pok_port" = "$DEVICE" ] && [ -n "$_pok_t" ] \
+	if [ "$_pok_gen" = "$_SN_DEVICE_GEN" ] && [ "$_pok_port" = "$DEVICE" ] && [ -n "$_pok_t" ] \
 	   && [ "$(( $(uptime_s) - _pok_t ))" -lt 30 ] 2>/dev/null; then
 		_pok=1
 	fi
 fi
-[ -n "$DEVICE" ] && [ -z "$_pok" ] \
-	&& ! "$RES/atprobe.sh" "$DEVICE" && DEVICE=""
+if [ -n "$DEVICE" ]; then
+	_probe_failure=""
+	if [ -z "$_pok" ] && [ "$(uci -q get '5gmodem.@5gmodem[0].auto_port')" = 1 ] &&
+	   profile_at_blocked "$_POLL_AM" "$DEVICE"; then
+		_probe_failure=blocked
+	elif [ -z "$_pok" ] && ! "$RES/atprobe.sh" "$DEVICE"; then
+		_probe_failure=silent
+	fi
+	if [ -n "$_probe_failure" ]; then
+		_failed_port=$DEVICE
+		DEVICE=""
+		at_unlock
+		. "$RES/at-rescan.sh"
+		rescan_at "$_failed_port" "$_probe_failure"
+	fi
+fi
 lt4220_mbim_port() {
 	local node="/sys/bus/usb/devices/$1" ctrl port
 	[ "$(cat "$node/idVendor" 2>/dev/null):$(cat "$node/idProduct" 2>/dev/null)" = 03f0:0857 ] || return 1
@@ -912,7 +964,7 @@ if [ -z "$DEVICE" ] && [ -n "$_POLL_AM" ]; then
 	_LT4220_MBIM=$(lt4220_mbim_port "$_POLL_AM")
 	[ -n "$_LT4220_MBIM" ] || _LT4220_QMI=$(lt4220_qmi_port "$_POLL_AM" "$(uci -q get "5gmodem.$_hl_sec.network")")
 fi
-if [ -z "$DEVICE$_LT4220_QMI$_LT4220_MM_QMI" ]; then
+if [ -z "$DEVICE$_LT4220_QMI$_LT4220_MM_QMI$_BAM_QMI" ]; then
 	_amp0_if=$(uci -q get "5gmodem.$_hl_sec.network")
 	if [ -z "$_LT4220_MBIM" ] && [ "$(uci -q get "network.$_amp0_if.proto" 2>/dev/null)" != modemmanager ] \
 	   && ! { [ "$_hl_noat" = "1" ] && [ "$(_active_onbus)" = 1 ]; } \
@@ -969,8 +1021,14 @@ if (sleep 0.0) 2>/dev/null; then _sts=0.05; else _sts=1; fi
 sms_tool() {
 	[ -n "$DEVICE" ] || return 0
 	_sti=$(_st_ident_cmd "$@")
+	for _stq in "$@"; do :; done
 	_stc=""
 	[ -n "$STATIC_CACHE" ] && [ -n "$_sti" ] && _stc="${STATIC_CACHE}_cmd_$_sti"
+	if [ -n "$_stc" ] && [ -s "$_stc" ]; then
+		case "$_sti" in CGMM|GMM|CGMI|GMI)
+			at_text_file "$_stc" || rm -f "$_stc" ;;
+		esac
+	fi
 	if [ -n "$_stc" ] && [ -s "$_stc" ]; then
 		_st_drop_ok < "$_stc"
 		return 0
@@ -1002,6 +1060,10 @@ sms_tool() {
 		kill -0 "$_stp" 2>/dev/null || wait "$_stp" 2>/dev/null
 	fi
 	_stp=""; _stk=""
+	case "$_sti:${_stq:-}" in
+		CGMM:*|GMM:*|CGMI:*|GMI:*|*:[Aa][Tt][Ii])
+			at_text_file "$_stf" || { rm -f "$_stf"; return 1; } ;;
+	esac
 	if [ -n "$_stc" ] && _st_static_ok "$_stf"; then
 		cp "$_stf" "$_stc.$$" 2>/dev/null && mv "$_stc.$$" "$_stc" 2>/dev/null
 	fi
@@ -1031,7 +1093,9 @@ else
 fi
 
 O=""
-if [ -n "$_LT4220_MBIM" ]; then
+if [ -n "$_BAM_QMI" ]; then
+	_CPORT_MM=$_BAM_QMI
+elif [ -n "$_LT4220_MBIM" ]; then
 	_CPORT_MM=$_LT4220_MBIM
 	_SN_NOAT=1
 elif [ -n "$_LT4220_QMI$_LT4220_MM_QMI" ]; then
@@ -1057,12 +1121,18 @@ $(sms_tool -D -d $DEVICE at "AT+CIMI")"
 		_at_recover "$DEVICE"
 		rm -f "$PORTOK" 2>/dev/null
 		_wg=$(_snapshot_age) && {
-			logger -t 5gmodem "poll of $DEVICE is stuck - serving the previous snapshot (${_wg}s)"
+			_failed_port=$DEVICE
+			at_unlock
+			. "$RES/at-rescan.sh"
+			# The current batch belongs to the old port. Use the new one on the next poll.
+			rescan_at "$_failed_port" silent
+			logger -t 5gmodem "poll of $_failed_port is stuck - serving the previous snapshot (${_wg}s)"
 			serve_cache "$_wg"; exit 0
 		}
 	fi
 	case "$O" in
-		*"+CSQ:"*) printf '%s %s\n' "$DEVICE" "$(uptime_s)" > "$PORTOK" 2>/dev/null ;;
+		*"+CSQ:"*) [ ! -f "/tmp/5gmodem/rescan_$_MKEY" ] || rm -f "/tmp/5gmodem/rescan_$_MKEY"
+			printf '%s %s %s\n' "$DEVICE" "$(uptime_s)" "$_SN_DEVICE_GEN" > "$PORTOK" 2>/dev/null ;;
 	esac
 else
 	O=$(gcom -d $DEVICE -s $RES/info.gcom 2>/dev/null)
@@ -1173,17 +1243,22 @@ if [ -n "$NETUP" ]; then
 		fi
 fi
 
-if [ -n "$_LT4220_QMI" ] && [ -n "$NETUP" ] && proto_in uqmi "$(uci -q get "network.$SEC.proto")"; then
+_nas_port="${_BAM_QMI:-$_LT4220_QMI}"
+if [ -n "$_nas_port" ] && [ -n "$NETUP" ] && proto_in uqmi "$(uci -q get "network.$SEC.proto")"; then
 	# These NAS queries use their own client, independent of the WDS bearer.
 	# Wait for netifd to finish setting it up before opening the channel.
 	case "$SECSTATUS" in
 		*'"pending": true'*|*'"teardown": true'*) ;;
 		*)
 			_lt_sample=$(
-				exec 9>"/var/lock/5gmodem_qmi_${_LT4220_QMI##*/}.lock"
+				if [ -n "$_BAM_QMI" ]; then
+					_QMI8916_PORT=$_BAM_QMI
+					qmi_channel_free || exit 1
+				fi
+				exec 9>"/var/lock/5gmodem_qmi_${_nas_port##*/}.lock"
 				for _lt_try in 1 2 3; do
 					if flock -n 9; then
-						uqmi -s -d "$_LT4220_QMI" -t 1500 --get-serving-system --get-signal-info
+						uqmi -s -d "$_nas_port" -t 1500 --get-serving-system --get-signal-info
 						break
 					fi
 					sleep 1
@@ -1675,6 +1750,7 @@ _sanv S3MIMO S3MOD S4MIMO S4MOD BANDWIDTH ENBID ULCC
 _sanv PATHLOSS TXPOWER TX_IDLE GPS_RADIO_LIMIT UECAT CQI VOLTE RSCP
 _sanv MAXDL MAXUL AMBRDL AMBRUL QCI
 _sanv ECIO RSRP RSRQ RSSI SINR _SN_CONNST
+case "$REG" in 0|2|3|4) BS_DIST="" ;; esac
 _sanv _SN_ALIAS _SN_CPORT BS_DIST TEMPS BATTERY BATTERY_CHG
 _SN_SIMWAIT='"sim_state":"unknown","waiting_sim":false'
 if [ -r "$RES/simwait.sh" ]; then
@@ -1899,7 +1975,7 @@ if { [ "$_pf_proto" = modemmanager ] || [ -n "$_MM_OWNS" ]; } && [ -z "$REG" ] &
 	fi
 fi
 
-if [ -n "$_LT4220_QMI" ]; then
+if [ -n "$_nas_port" ]; then
 	RSSI=$(jsonfilter -s "$_lt_sig" -e '@.rssi' 2>/dev/null)
 	RSRP=$(jsonfilter -s "$_lt_sig" -e '@.rsrp' 2>/dev/null)
 	RSRQ=$(jsonfilter -s "$_lt_sig" -e '@.rsrq' 2>/dev/null)
@@ -2028,9 +2104,8 @@ _qmi_refresh() {
 		END { flushs(); printf "%s", out }
 	')
 	_qr_cl=$(_qmi_metric_read "$_qr_w" --nas-get-cell-location-info 2>/dev/null)
-	_qr_ta=$(printf '%s\n' "$_qr_cl" | sed -n "s/.*LTE Timing Advance: *'\([0-9]*\)'.*/\1/p" | head -1)
-	_qr_dist=""
-	[ -n "$_qr_ta" ] && _qr_dist=$((_qr_ta * 150))
+	_qr_anchor=$(printf '%s\n' "$_qr_cl" | awk -v distance_only=1 -f "$RES/qmi-lte-cells.awk" -)
+	_qr_dist=${_qr_anchor##*|}
 	_qr_cell=$(printf '%s\n' "$_qr_cl" | awk '
 		/^Intrafrequency LTE Info/ { f=1; next }
 		/^[^ \t]/ { f=0 }
@@ -2107,11 +2182,12 @@ _qmi_refresh() {
 			printf '%s\n' "$_qr_rate" > "$_qr_p.rate.tmp" && mv "$_qr_p.rate.tmp" "$_qr_p.rate"
 		fi
 	fi
+	# Keep the last reading in idle mode only for the same LTE anchor.
+	_qr_key="${_qr_cell:-|}|${_qr_anchor%|*}"
 	if [ -n "$_qr_dist" ]; then
-		printf '%s' "$_qr_dist" > "$_qr_p.dist.tmp" && mv "$_qr_p.dist.tmp" "$_qr_p.dist"
-		printf '%s' "$_qr_cell" > "$_qr_p.distc"
-	elif [ -z "$_qr_cell" ] || [ "$(cat "$_qr_p.distc" 2>/dev/null)" != "$_qr_cell" ]; then
-		rm -f "$_qr_p.dist" "$_qr_p.distc"
+		printf '%s|%s\n' "$_qr_key" "$_qr_dist" > "$_qr_p.dist.tmp" && mv "$_qr_p.dist.tmp" "$_qr_p.dist"
+	elif [ -z "$_qr_cell" ] || [ -z "$_qr_anchor" ] || [ "$(cut -d'|' -f1-4 "$_qr_p.dist" 2>/dev/null)" != "$_qr_key" ]; then
+		rm -f "$_qr_p.dist"
 	fi
 	if [ -z "$(find "$_qr_p.ntz" -mmin -10 2>/dev/null)" ]; then
 		_qr_tz=$(_qmi_metric_read "$_qr_w" --nas-get-network-time 2>/dev/null | awk -F"'" '
@@ -2299,7 +2375,7 @@ _QS_STALE=300
 # Optional Basic Connect Extensions fallback. Query only an existing MBIM
 # proxy and explicitly match the USB instance. Do not start a second owner.
 _mbim_supplement() {
-	local wdm node gen file now then ch pci rp rq cid tac rows bn saved
+	local wdm node gen file now then ch pci rp rq cid tac rows bn saved dist
 	case "$MODE" in LTE*|4G*) ;; *) return ;; esac
 	case "$IFPROTO" in modemmanager|mbimp) ;; *) return ;; esac
 	[ -n "$_POLL_AM" ] && [ -n "$_MKEY" ] && command -v mbimcli >/dev/null || return
@@ -2319,7 +2395,7 @@ _mbim_supplement() {
 	if [ $((now-then)) -ge 120 ] || { [ -s "$file" ] && [ $((now-then)) -ge 15 ]; }; then
 		echo "$now" > "$file.time"
 		(
-			LC_ALL=C mbimcli -p -d "$wdm" --ms-query-base-stations-info > "$file.raw" &
+			LC_ALL=C sh /usr/share/5gmodem/mbim-client.sh -p -d "$wdm" --ms-query-base-stations-info > "$file.raw" &
 			pid=$!
 			for second in 1 2 3 4 5; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
 			kill "$pid" 2>/dev/null
@@ -2351,6 +2427,10 @@ _mbim_supplement() {
 	case "$RSRQ" in ''|-) rq=$(jsonfilter -s "[$rows]" -e '@[0].rsrq'); [ -z "$rq" ] || RSRQ="$rq" ;; esac
 	case "$CID_DEC" in ''|-|0) [ -z "$cid" ] || { CID_DEC=$cid; CID_HEX=$(printf '%X' "$cid"); } ;; esac
 	case "$TAC" in ''|-) tac=$(jsonfilter -s "[$rows]" -e '@[0].tac'); [ -z "$tac" ] || TAC=$(printf '%X' "$tac") ;; esac
+	if [ -z "$BS_DIST" ]; then
+		dist=$(jsonfilter -s "[$rows]" -e '@[0].bs_distance' 2>/dev/null)
+		case "$dist" in ''|*[!0-9]*) ;; *) BS_DIST=$dist ;; esac
+	fi
 	EARFCN=$ch
 	PCI=$pci
 	case "$PBAND" in ''|-) bn=$(earfcn2band "$ch"); [ -z "$bn" ] || PBAND=$(band4g "$bn") ;; esac
@@ -2360,6 +2440,7 @@ _mbim_supplement() {
 }
 
 _qmi_supplement() {
+	local _QMI8916_PORT="$_BAM_QMI"
 	command -v qmicli >/dev/null 2>&1 || return 0
 	if [ -n "$_LT4220_QMI$_LT4220_MM_QMI" ]; then
 		_QS_WDM="${_LT4220_QMI:-$_LT4220_MM_QMI}"
@@ -2383,7 +2464,7 @@ _qmi_supplement() {
 	[ -c "$_QS_WDM" ] || return 0
 
 	qmi_channel_free || return 0
-	_poll_chan_free || return 0
+	[ -n "$_BAM_QMI" ] || _poll_chan_free || return 0
 	_QS_P="/tmp/5gmodem/qmi_$_MKEY"
 
 	if [ -z "$MAXDL" ]; then
@@ -2442,6 +2523,20 @@ _profile_lte_serving() {
 		''|-) bn=$(earfcn2band "$ch"); [ -z "$bn" ] || PBAND=$(band4g "$bn") ;;
 	esac
 	case "$MODE" in LTE|4G|LTE-A) [ -z "$PBAND" ] || MODE="$MODE | $PBAND" ;; esac
+	return 0
+}
+
+_qmi_distance() {
+	local tac cid ch pci meters
+	[ -z "$BS_DIST" ] && [ -s "$_QS_P.dist" ] || return 0
+	case "$MODE" in LTE*|4G*|*NSA*|*5G*4G*) ;; *) return 0 ;; esac
+	IFS='|' read -r tac cid ch pci meters < "$_QS_P.dist" || return 0
+	case "$meters" in ''|*[!0-9]*) return 0 ;; esac
+	case "$CID_DEC" in ''|-|0|"$cid") ;; *) return 0 ;; esac
+	case "$TAC_DEC" in ''|-|"$tac") ;; *) return 0 ;; esac
+	case "$EARFCN" in ''|-|"$ch") ;; *) return 0 ;; esac
+	case "$PCI" in ''|-|"$pci") ;; *) return 0 ;; esac
+	[ "$meters" -gt 0 ] && [ "$meters" -le 100200 ] && BS_DIST=$meters
 	return 0
 }
 
@@ -2560,7 +2655,7 @@ _qmi_fill() {
 	fi
 	case "$BANDWIDTH" in ''|-) [ -s "$_QS_P.bw" ] && BANDWIDTH=$(cat "$_QS_P.bw") ;; esac
 	case "$TXPOWER"  in ''|-) [ "$TX_IDLE" != 1 ] && [ -s "$_QS_P.tx" ] && TXPOWER=$(cat "$_QS_P.tx") ;; esac
-	[ -s "$_QS_P.dist" ] && BS_DIST=$(cat "$_QS_P.dist")
+	_qmi_distance
 	case "$MODE" in
 		UMTS*|WCDMA*|HSDPA*|HSUPA*|HSPA*|3G*)
 			_QS_B3C=$(cat "$_QS_P.b3g" 2>/dev/null)
@@ -2832,7 +2927,8 @@ if [ -z "$PHONE" ] && command -v mmcli >/dev/null 2>&1; then
 	fi
 fi
 
-[ -n "$(echo $MODEL)" ] || MODEL=""
+# Discard log streams before logging, alias lookup or JSON serialization.
+model_text_ok "$MODEL" || MODEL=""
 # A late answer to somebody else's command (an SMS storage query, say) read as the model name:
 # such a line must not reach the page, the name comes from the modem record instead.
 case "$MODEL" in
@@ -2854,6 +2950,7 @@ fi
 AMP_SEC=""
 _amp="$_POLL_AM"
 [ -n "$_amp" ] && AMP_SEC="$_hl_sec"
+model_text_ok "$MODEL" || MODEL=""
 if [ -n "$MODEL" ] && [ -n "$AMP_SEC" ] \
    && ! _model_vendor_ok "$MODEL" "$(uci -q get "5gmodem.$AMP_SEC.vidpid")"; then
 	logger -t 5gmodem "model \"$MODEL\" is not from vendor $(uci -q get "5gmodem.$AMP_SEC.vidpid") - not writing it to the profile"

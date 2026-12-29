@@ -28,17 +28,54 @@ function page() {
   vm.runInContext("String.prototype.format = function (...values) { return this.replace(/%s/g, () => values.shift()); };", c);
   vm.runInContext(bands.slice(0, bands.indexOf('return baseclass.extend({')), c);
   vm.runInContext(detail.slice(detail.indexOf('function _nbSame('), detail.indexOf('function nbLockNote(')), c);
-  c.ctx = { pagePath: () => c.tab, blockExpanded: () => false, setModemBusy() {}, clearModemBusy() {} };
+  c.ctx = { forPage: fn => fn, pagePath: () => c.tab, blockExpanded: () => false, setModemBusy() {}, clearModemBusy() {} };
   c.tick = async () => { timers.shift()(); await flush(); };
   return c;
 }
 
 const button = (n, initial, now) => ({
-  classList: { contains: name => name === 'cbi-button-action' && now },
+  classList: {
+    contains: name => name === 'cbi-button-action' && now,
+    toggle(name, on) { if (name === 'cbi-button-action') now = on; }
+  },
   getAttribute: name => ({ 'data-band': String(n), 'data-on0': initial ? '1' : '0' })[name]
 });
 
 (async () => {
+  // The AT part of a mixed MM/NSA write must not follow the user to a new tab.
+  for (const change of ['stay', 'switch', 'return', 'queued']) {
+    const r = page();
+    r.bandSource = 'mmcli';
+    r.ctx.getMmIdx = () => '3';
+    r.pageModemPath = r.tab;
+    r.metricsEpoch = 0;
+    vm.runInContext(detail.slice(detail.indexOf('function forPage('), detail.indexOf('function loadMmIdx(')), r);
+    r.ctx.forPage = r.forPage;
+    r.document.querySelector = () => ({});
+    r.document.querySelectorAll = () => ['lte', 'nsa'].map((type, i) => ({
+      getAttribute: name => name === 'data-btype' ? type : ['eutran-3', '78'][i]
+    }));
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    if (change === 'queued') r.window.__5gmSwitchP = pending;
+    r.fs.exec = async (_, args) => {
+      r.writes.push(Array.from(args));
+      await pending;
+      return {code: 0};
+    };
+    const action = r.applyBands();
+    await flush();
+    if (change !== 'stay') { r.pageModemPath = r.tab = '1-2'; r.metricsEpoch++; }
+    if (change === 'return') { r.pageModemPath = r.tab = '1-1'; r.metricsEpoch++; }
+    release();
+    await action;
+    const expected = change === 'queued' ? [] : [['mmsetbands', 'eutran-3', '3', 'for=1-1']];
+    if (change === 'stay') expected.push(['setbands5gnsa', '78', 'for=1-1']);
+    assert.deepEqual(r.writes, expected, change);
+    assert.deepEqual(r.notices, []);
+    assert.equal(r.timers.length, change === 'stay' ? 2 : 0);
+  }
+
   const m = page();
   await m.applyNetModeAT(1, '3G');
   assert.deepEqual(m.notices, []);
@@ -141,6 +178,43 @@ const button = (n, initial, now) => ({
   assert.deepEqual(Array.from(b._bandChanges(false)), ['setall', '3g=1']);
   assert.deepEqual(Array.from(b._bandChanges(true)), ['setall', 'lte=default', 'nsa=default', 'sa=default', '3g=default']);
   b.groups['3g'] = [button(1, true, false)];
-  assert.equal(b._bandChanges(false), null);
+  assert.deepEqual(Array.from(b._bandChanges(false)), ['setall']);
+  assert.ok(b.groups['3g'][0].classList.contains('cbi-button-action'));
+  const warm = page();
+  warm.window.localStorage = {getItem: () => JSON.stringify({m:'cell 1300 0', t:'vendor', j:{celllock:'off'}})};
+  warm.applyVendorJson = data => { warm.cached = data; };
+  warm.warmRenderBands();
+  assert.equal(warm.cached.celllock, undefined);
+  const existing = page();
+  existing.bandSource = 'modemband';
+  existing.groups = { '3g': [button(5, true, false)], lte: [button(3, false, false), button(20, true, true)] };
+  existing.ctx.blockExpanded = () => true;
+  existing.ctx.forPage = fn => fn;
+  existing.reply = '{"pending":true}';
+  await existing.applyBands();
+  assert.deepEqual(existing.writes, []);
+  assert.deepEqual(existing.reads, [['jsonrefresh','for=1-1']]);
+  assert.equal(existing.notices[0][1], 'info');
+  assert.ok(existing.groups['3g'][0].classList.contains('cbi-button-action'));
+  assert.ok(existing.groups.lte[1].classList.contains('cbi-button-action'));
+  const ec = page();
+  ec.bandSource = 'modemband';
+  ec.groups = { '3g': [1, 5, 8].map(n => button(n, true, false)),
+    lte: [button(3, true, false), button(20, true, true)] };
+  ec.fs.exec = async (_, args) => {
+    ec.writes.push(Array.from(args));
+    return { stdout: JSON.stringify({ id: '1', state: 'done' }) };
+  };
+  await ec.applyBands();
+  assert.deepEqual(ec.notices, []);
+  assert.deepEqual(ec.writes, [['setall', 'lte=20', 'for=1-1']]);
+  assert.ok(ec.groups['3g'].every(btn => btn.classList.contains('cbi-button-action')));
+  ec.groups = { lte: [button(20, true, false)], '3g': [button(8, false, true)],
+    nsa: [button(78, true, false)], '2g': [button(900, true, false)] };
+  assert.deepEqual(Array.from(ec._bandChanges(false)), ['setall', '3g=8']);
+  ec.groups = { lte: [button(20, true, false)], '3g': [button(8, true, false)] };
+  await ec.applyBands();
+  assert.equal(ec.writes.length, 1);
+  assert.deepEqual(ec.notices, [['Select at least one band', 'error']]);
   console.log('PASS: live radio readback, rapid mode changes, cell lock, tab switching and independent band sets');
 })().catch(err => { console.error(err); process.exitCode = 1; });

@@ -7755,6 +7755,9 @@ msgstr "调制解调器未确认 SIM PIN 操作"
 msgid "The modem is busy"
 msgstr "调制解调器正忙"
 
+msgid "The FG360 GPS drivers are not ready. Waiting for the firmware to load them."
+msgstr "FG360 的 GPS 驱动程序尚未就绪。正在等待固件加载驱动程序。"
+
 msgid "Could not read GPS data."
 msgstr "无法读取 GPS 数据。"
 
@@ -8051,3 +8054,144 @@ msgstr "更改 LTE 聚合配置会暂时断开移动网络连接。是否继续�
 
 msgid "The active profile differs from the saved one. Apply to save your choice for startup."
 msgstr "当前配置与已保存的配置不同。点击“应用”保存选择，以便下次启动时使用。"
+
+msgid "Apply with rollback"
+msgstr "应用并启用回滚"
+
+msgid "Average / peak"
+msgstr "平均 / 峰值"
+
+msgid "Billing day"
+msgstr "结算起始日"
+
+msgid "Check the modem settings manually."
+msgstr "请手动检查调制解调器设置。"
+
+msgid "Connection check"
+msgstr "连接检查"
+
+msgid "No verified connection or reversible setting."
+msgstr "无法确认连接或回滚能力。"
+
+msgid "One setting at a time. If connectivity fails, the modem will try to restore its previous setting. Keep backup access and do not reboot."
+msgstr "每次更改一项。断网时会尝试恢复原设置。请保留备用连接，不要重启。"
+
+msgid "Previous setting restored."
+msgstr "已恢复原设置。"
+
+msgid "SIM traffic limit"
+msgstr "SIM 流量上限"
+
+msgid "Select a cell or edit a band group first."
+msgstr "请先选择小区或修改频段。"
+
+msgid "Statistics warning only. Routing stays unchanged."
+msgstr "仅在统计中提示，不更改路由。"
+
+msgid "Warning threshold"
+msgstr "警告阈值"
+
+msgid "Hide private data"
+msgstr "隐藏个人信息"
+
+msgid "Show private data"
+msgstr "显示个人信息"
+
+msgid "Private data hidden. Close"
+msgstr "个人信息已隐藏。关闭"
+
+msgid "Could not apply the USB modem setting."
+msgstr "无法应用 USB 调制解调器设置。"
+
+msgid "Disable USB autosuspend for this modem"
+msgstr "禁用此调制解调器的 USB 自动挂起"
+
+msgid "Disable USB 2.0 link power management for this modem"
+msgstr "禁用此调制解调器的 USB 2.0 链路电源管理"
+
+msgid "Protect modem traffic from MediaTek HNAT"
+msgstr "防止 MediaTek HNAT 干扰调制解调器流量"
+
+msgid "Disables HNAT for the entire router while this modem is the primary IPv4 connection and listed by HNAT. Use if ping works but websites fail."
+msgstr "当此调制解调器是主要 IPv4 连接且在 HNAT 列表中时，禁用整个路由器的 HNAT。适用于能 ping 通但无法打开网站的情况。"
+
+msgid "No band changes. Empty rows keep their previous selection. To use only one network type, select it in Network mode."
+msgstr "频段未更改。空行保留原来的选择。如需仅使用一种网络类型，请在网络模式中选择。"
+
+msgid "Clear the recipient field before sending to a group."
+msgstr "群发前请清空收件人栏。"
+
+msgid "Send this SMS to all contacts (%d)?"
+msgstr "向所有联系人（%d 位）发送此短信吗？"
+
+msgid "Active"
+msgstr "当前线路"
+
+msgid "Backup in use"
+msgstr "正在使用备用线路"
+
+msgid "Cell lock status temporarily unavailable"
+msgstr "暂时无法读取锁定小区状态"
+
+msgid "Connection history"
+msgstr "连接历史"
+
+msgid "Connection restored"
+msgstr "连接已恢复"
+
+msgid "Current"
+msgstr "当前"
+
+msgid "Default route changed"
+msgstr "默认路由已更改"
+
+msgid "Full access"
+msgstr "完全访问"
+
+msgid "Limited access"
+msgstr "访问受限"
+
+msgid "Manually disabled"
+msgstr "已手动停用"
+
+msgid "Multiple cell locks are read-only to preserve the full list."
+msgstr "已锁定多个小区。为保留完整列表，仅可查看。"
+
+msgid "No Internet"
+msgstr "无法访问互联网"
+
+msgid "Preferred for full access"
+msgstr "优先使用可完全访问的线路"
+
+msgid "Previous link disabled manually"
+msgstr "上一条线路已手动停用"
+
+msgid "Previous link failed"
+msgstr "上一条线路检查失败"
+
+msgid "Previous link lost"
+msgstr "上一条线路已断开"
+
+msgid "Selected manually"
+msgstr "已手动选择"
+
+msgid "Show more"
+msgstr "显示更多"
+
+msgid "Set limit"
+msgstr "设置限额"
+
+msgid "Edit limit"
+msgstr "修改限额"
+
+msgid "Remove limit"
+msgstr "取消限额"
+
+msgid "Monthly limit"
+msgstr "每月流量限额"
+
+msgid "1 h"
+msgstr "1 小时"
+
+msgid "24 h"
+msgstr "24 小时"

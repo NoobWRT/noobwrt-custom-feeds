@@ -7755,6 +7755,9 @@ msgstr "Modem tidak mengonfirmasi operasi PIN SIM"
 msgid "The modem is busy"
 msgstr "Modem sedang sibuk"
 
+msgid "The FG360 GPS drivers are not ready. Waiting for the firmware to load them."
+msgstr "Driver GPS FG360 belum siap. Menunggu firmware memuat driver."
+
 msgid "Could not read GPS data."
 msgstr "Gagal membaca data GPS."
 
@@ -8051,3 +8054,144 @@ msgstr "Mengubah profil agregasi LTE akan memutus internet seluler sebentar. Lan
 
 msgid "The active profile differs from the saved one. Apply to save your choice for startup."
 msgstr "Profil aktif berbeda dari yang tersimpan. Klik Terapkan untuk menyimpan pilihan saat perangkat dinyalakan."
+
+msgid "Apply with rollback"
+msgstr "Terapkan dengan pemulihan"
+
+msgid "Average / peak"
+msgstr "Rata-rata / puncak"
+
+msgid "Billing day"
+msgstr "Tanggal awal tagihan"
+
+msgid "Check the modem settings manually."
+msgstr "Periksa pengaturan modem secara manual."
+
+msgid "Connection check"
+msgstr "Pemeriksaan koneksi"
+
+msgid "No verified connection or reversible setting."
+msgstr "Koneksi atau pemulihan tidak dapat dipastikan."
+
+msgid "One setting at a time. If connectivity fails, the modem will try to restore its previous setting. Keep backup access and do not reboot."
+msgstr "Satu pengaturan per langkah. Jika koneksi gagal, pengaturan sebelumnya akan dicoba kembali. Siapkan akses cadangan dan jangan mulai ulang."
+
+msgid "Previous setting restored."
+msgstr "Pengaturan sebelumnya dipulihkan."
+
+msgid "SIM traffic limit"
+msgstr "Batas data SIM"
+
+msgid "Select a cell or edit a band group first."
+msgstr "Pilih sel atau ubah pita dahulu."
+
+msgid "Statistics warning only. Routing stays unchanged."
+msgstr "Hanya peringatan statistik. Rute tetap sama."
+
+msgid "Warning threshold"
+msgstr "Ambang peringatan"
+
+msgid "Hide private data"
+msgstr "Sembunyikan data pribadi"
+
+msgid "Show private data"
+msgstr "Tampilkan data pribadi"
+
+msgid "Private data hidden. Close"
+msgstr "Data pribadi disembunyikan. Tutup"
+
+msgid "Could not apply the USB modem setting."
+msgstr "Pengaturan modem USB gagal diterapkan."
+
+msgid "Disable USB autosuspend for this modem"
+msgstr "Nonaktifkan penangguhan otomatis USB untuk modem ini"
+
+msgid "Disable USB 2.0 link power management for this modem"
+msgstr "Nonaktifkan penghematan daya tautan USB 2.0 untuk modem ini"
+
+msgid "Protect modem traffic from MediaTek HNAT"
+msgstr "Lindungi lalu lintas modem dari MediaTek HNAT"
+
+msgid "Disables HNAT for the entire router while this modem is the primary IPv4 connection and listed by HNAT. Use if ping works but websites fail."
+msgstr "Menonaktifkan HNAT di seluruh router selama modem ini menjadi koneksi IPv4 utama dan terdaftar di HNAT. Gunakan jika ping berhasil tetapi situs tidak terbuka."
+
+msgid "No band changes. Empty rows keep their previous selection. To use only one network type, select it in Network mode."
+msgstr "Pita tidak berubah. Baris kosong mempertahankan pilihan sebelumnya. Untuk memakai satu jenis jaringan saja, pilih di Mode jaringan."
+
+msgid "Clear the recipient field before sending to a group."
+msgstr "Kosongkan kolom penerima sebelum mengirim ke grup."
+
+msgid "Send this SMS to all contacts (%d)?"
+msgstr "Kirim SMS ini ke semua kontak (%d)?"
+
+msgid "Active"
+msgstr "Jalur aktif"
+
+msgid "Backup in use"
+msgstr "Jalur cadangan digunakan"
+
+msgid "Cell lock status temporarily unavailable"
+msgstr "Status penguncian sel belum tersedia"
+
+msgid "Connection history"
+msgstr "Riwayat koneksi"
+
+msgid "Connection restored"
+msgstr "Koneksi pulih"
+
+msgid "Current"
+msgstr "Saat ini"
+
+msgid "Default route changed"
+msgstr "Rute utama berubah"
+
+msgid "Full access"
+msgstr "Akses penuh"
+
+msgid "Limited access"
+msgstr "Akses terbatas"
+
+msgid "Manually disabled"
+msgstr "Dinonaktifkan manual"
+
+msgid "Multiple cell locks are read-only to preserve the full list."
+msgstr "Beberapa sel terkunci. Daftar hanya dapat dilihat agar tetap utuh."
+
+msgid "No Internet"
+msgstr "Tidak ada akses Internet"
+
+msgid "Preferred for full access"
+msgstr "Jalur dengan akses penuh diprioritaskan"
+
+msgid "Previous link disabled manually"
+msgstr "Jalur sebelumnya dinonaktifkan manual"
+
+msgid "Previous link failed"
+msgstr "Pemeriksaan jalur sebelumnya gagal"
+
+msgid "Previous link lost"
+msgstr "Jalur sebelumnya terputus"
+
+msgid "Selected manually"
+msgstr "Dipilih manual"
+
+msgid "Show more"
+msgstr "Tampilkan lagi"
+
+msgid "Set limit"
+msgstr "Tetapkan batas"
+
+msgid "Edit limit"
+msgstr "Ubah batas"
+
+msgid "Remove limit"
+msgstr "Hapus batas"
+
+msgid "Monthly limit"
+msgstr "Batas bulanan"
+
+msgid "1 h"
+msgstr "1 jam"
+
+msgid "24 h"
+msgstr "24 jam"

@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=modemdata
-PKG_VERSION:=20261017
+PKG_VERSION:=20261226
 PKG_RELEASE:=2
 
 include $(INCLUDE_DIR)/package.mk

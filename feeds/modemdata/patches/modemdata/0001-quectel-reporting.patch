@@ -5,7 +5,7 @@ index 3b1343c..41b8fed 100644
 @@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
  
  PKG_NAME:=modemdata
- PKG_VERSION:=20261017
+ PKG_VERSION:=20261226
 -PKG_RELEASE:=1
 +PKG_RELEASE:=2
  
@@ -219,9 +219,9 @@ diff --git a/modemdata/files/usr/share/modemdata/params.sh b/modemdata/files/usr
 index 0f28524..4664058 100755
 --- a/modemdata/files/usr/share/modemdata/params.sh
 +++ b/modemdata/files/usr/share/modemdata/params.sh
-@@ -184,7 +184,9 @@ FORCE_PLMN=$2
+@@ -22,7 +22,9 @@ RES="/usr/share/modemdata"
  
- RES="/usr/share/modemdata"
+ . $RES/libs/bands
  
 -O=$(sms_tool -D -d $DEVICE at "AT+CSQ;+COPS=3,0;+COPS?;+COPS=3,2;+COPS?;+CREG=2;+CREG?;+CPIN?" | tr -d '\r')
 +. "$RES/libs/at.sh"

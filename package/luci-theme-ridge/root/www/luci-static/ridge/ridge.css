@@ -1,0 +1,364 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+@font-face {
+	font-family: Inter;
+	src: url("InterVariable.woff2") format("woff2");
+	font-style: normal;
+	font-weight: 100 900;
+	font-display: swap;
+}
+
+.ridge {
+	--font-sans: Inter, system-ui, sans-serif;
+	--primary-color-high: #2860d2;
+	--primary-color-medium: #2351bb;
+	--primary-color-low: #1d4095;
+	--ridge-ink: #19233a;
+	--ridge-muted: #576579;
+	--ridge-page: #f6f8fc;
+	--ridge-panel: #fff;
+	--ridge-line: #dce3ee;
+	--ridge-selected: #e9efff;
+	--ridge-bar-height: 60px;
+	--ridge-nav-width: 228px;
+}
+
+.ridge body {
+	margin: 0;
+	padding: 0;
+	min-height: 100vh;
+	background: var(--ridge-page);
+	color: var(--ridge-ink);
+	font: 400 14px/1.55 var(--font-sans);
+	overflow-y: auto;
+}
+
+.ridge :focus-visible {
+	outline: 2px solid var(--primary-color-high);
+	outline-offset: 2px;
+}
+
+.ridge-skip {
+	position: fixed;
+	z-index: 900;
+	top: 8px;
+	left: 8px;
+	padding: 8px 12px;
+	transform: translateY(-150%);
+	background: var(--ridge-panel);
+}
+
+.ridge-skip:focus {
+	transform: translateY(0);
+}
+
+.ridge .ridge-bar {
+	min-height: var(--ridge-bar-height);
+	box-sizing: border-box;
+	display: flex;
+	align-items: center;
+	gap: 16px;
+	margin: 0;
+	padding: 0 24px;
+	border-bottom: 1px solid var(--ridge-line);
+	color: var(--ridge-ink);
+	background: var(--ridge-panel);
+	box-shadow: none;
+}
+
+.ridge .ridge-brand {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-shrink: 0;
+	color: var(--ridge-ink);
+	font-size: 14px;
+	font-weight: 700;
+	text-shadow: none;
+}
+
+.ridge-brand small {
+	margin-inline-start: 6px;
+	color: var(--ridge-muted);
+	font-size: 12px;
+	font-weight: 450;
+	overflow-wrap: anywhere;
+}
+
+.ridge-bar #indicators {
+	float: none;
+	margin: 0 0 0 auto;
+}
+
+.ridge-layout {
+	flex: 1;
+	display: grid;
+	grid-template-columns: var(--ridge-nav-width) minmax(0, 1fr);
+}
+
+.ridge-sidebar {
+	position: sticky;
+	top: var(--ridge-bar-height);
+	align-self: start;
+	box-sizing: border-box;
+	height: calc(100dvh - var(--ridge-bar-height));
+	overflow: auto;
+	padding: 18px 12px;
+	background: var(--ridge-panel);
+	border-inline-end: 1px solid var(--ridge-line);
+}
+
+.ridge-sidebar ul {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+.ridge-sidebar li {
+	margin: 2px 0;
+}
+
+.ridge-sidebar :is(a, summary) {
+	display: block;
+	box-sizing: border-box;
+	padding: 7px 10px;
+	border-radius: 6px;
+	color: var(--ridge-ink);
+	font-size: 13px;
+	line-height: 20px;
+	overflow-wrap: anywhere;
+}
+
+.ridge-sidebar :is(a, summary):hover {
+	background: var(--ridge-page);
+	text-decoration: none;
+}
+
+.ridge-links > li > a,
+.ridge-links > li > details > summary {
+	display: grid;
+	grid-template-columns: 16px minmax(0, 1fr);
+	column-gap: 9px;
+}
+
+.ridge-menu-icon {
+	width: 16px;
+	height: 16px;
+	margin-block-start: 2px;
+	color: var(--ridge-muted);
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 1.65;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+.ridge-sidebar a[aria-current="page"] > .ridge-menu-icon {
+	color: inherit;
+}
+
+.ridge-sidebar summary {
+	position: relative;
+	padding-inline-end: 28px;
+	cursor: pointer;
+	list-style: none;
+	font-weight: 550;
+}
+
+.ridge-sidebar summary::-webkit-details-marker {
+	display: none;
+}
+
+.ridge-sidebar summary::after {
+	content: '';
+	position: absolute;
+	inset-inline-end: 12px;
+	top: 14px;
+	width: 6px;
+	height: 6px;
+	border-inline-end: 1px solid currentColor;
+	border-block-end: 1px solid currentColor;
+	transform: rotate(-45deg);
+}
+
+.ridge-sidebar details[open] > summary::after {
+	transform: rotate(45deg);
+}
+
+.ridge-sidebar details ul {
+	margin: 4px 0 8px;
+	margin-inline-start: 17px;
+	padding-inline-start: 6px;
+	border-inline-start: 1px solid var(--ridge-line);
+}
+
+.ridge-sidebar a[aria-current="page"] {
+	color: var(--primary-color-low);
+	background: var(--ridge-selected);
+	font-weight: 600;
+}
+
+.ridge-sidebar .ridge-modes {
+	margin-bottom: 10px;
+	padding-bottom: 10px;
+	border-bottom: 1px solid var(--ridge-line);
+}
+
+.ridge-workspace {
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+}
+
+.ridge #maincontent.container {
+	box-sizing: border-box;
+	width: min(100%, 1240px);
+	max-width: none;
+	min-width: 0;
+	margin: 0 auto;
+	padding: 30px clamp(14px, 3vw, 42px);
+	scroll-margin-block-start: var(--ridge-bar-height);
+}
+
+.ridge #maincontent :is(h1, h2, h3, legend),
+.ridge .modal h4 {
+	color: var(--ridge-ink);
+	font-family: var(--font-sans);
+	font-weight: 650;
+	letter-spacing: -.025em;
+}
+
+.ridge #maincontent h2 {
+	font-size: clamp(22px, 2.4vw, 30px);
+	line-height: 1.25;
+	margin-block: 0 16px;
+}
+
+.ridge #maincontent h3 {
+	font-size: 17px;
+	line-height: 1.4;
+}
+
+.ridge :is(.cbi-map-descr, .cbi-section-descr, .cbi-value-description) {
+	color: var(--ridge-muted);
+}
+
+.ridge #maincontent .cbi-section {
+	border: 1px solid var(--ridge-line);
+	border-radius: 10px;
+	background: var(--ridge-panel);
+	padding: 14px;
+	margin-block-end: 16px;
+}
+
+.ridge #maincontent fieldset.cbi-section {
+	min-inline-size: 0;
+}
+
+.ridge #maincontent .cbi-section legend {
+	padding-inline: 5px;
+}
+
+.ridge #maincontent :is(input, select, textarea, button),
+.ridge .modal :is(input, select, textarea, button),
+.ridge :is(.btn, .cbi-button) {
+	font-family: var(--font-sans);
+}
+
+.ridge :is(.btn, .cbi-button) {
+	border-radius: 6px;
+	box-shadow: none;
+}
+
+/* Bootstrap gives Save a light background after Apply or a negative action.
+   Override that sibling rule while keeping the standalone button variants. */
+.ridge :is(.cbi-button-apply, .cbi-button-save, .cbi-button-positive),
+.ridge .cbi-page-actions :is(.cbi-button-apply, .cbi-button-negative) + .cbi-button-save {
+	--on-color: #fff;
+	background: var(--primary-color-medium);
+	border-color: var(--primary-color-medium);
+	color: #fff;
+}
+
+.ridge :is(.cbi-button-apply, .cbi-button-save, .cbi-button-positive):enabled:hover,
+.ridge .cbi-page-actions :is(.cbi-button-apply, .cbi-button-negative) + .cbi-button-save:enabled:hover {
+	background: var(--primary-color-low);
+	border-color: var(--primary-color-low);
+	color: #fff;
+}
+
+.ridge #maincontent :is(.table, .table .th, .table .td) {
+	border-color: var(--ridge-line);
+}
+
+.ridge #maincontent .table .th {
+	color: var(--ridge-ink);
+}
+
+.ridge .ridge-footer {
+	padding: 14px clamp(14px, 3vw, 42px);
+	border-top: 1px solid var(--ridge-line);
+	color: var(--ridge-muted);
+}
+
+.ridge .ridge-footer span {
+	margin: 0;
+}
+
+.ridge .modal {
+	border-radius: 12px;
+}
+
+#ridge-toggle {
+	display: none;
+}
+
+@media (max-width: 850px) {
+	.ridge .ridge-bar {
+		padding-inline: 12px;
+		gap: 8px;
+	}
+
+	.ridge-brand small {
+		display: none;
+	}
+
+	#ridge-toggle:not([hidden]) {
+		display: inline-block;
+		min-height: 36px;
+		padding: 4px 10px;
+		border: 1px solid var(--ridge-line);
+		border-radius: 6px;
+		background: var(--ridge-panel);
+		color: var(--ridge-ink);
+		font-family: var(--font-sans);
+	}
+
+	.ridge-layout {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.ridge-sidebar {
+		display: none;
+		position: sticky;
+		z-index: 799;
+		width: 100%;
+		height: auto;
+		max-height: calc(100dvh - var(--ridge-bar-height));
+		border-inline-end: 0;
+		border-bottom: 1px solid var(--ridge-line);
+	}
+
+	.ridge-sidebar.ridge-expanded {
+		display: block;
+	}
+
+	.ridge-workspace {
+		flex: 1;
+	}
+
+	.ridge #maincontent.container {
+		padding-block: 18px;
+	}
+}

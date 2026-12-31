@@ -66,8 +66,11 @@ bandtxt() {
 	"3") echo " $BAND: FDD 1800 MHz";;
 	"4") echo " $BAND: FDD 1700 MHz";;
 	"5") echo " $BAND: FDD  850 MHz";;
+	"6") echo " $BAND: FDD  800 MHz";;
 	"7") echo " $BAND: FDD 2600 MHz";;
 	"8") echo " $BAND: FDD  900 MHz";;
+	"9") echo " $BAND: FDD 1800 MHz";;
+	"10") echo "$BAND: FDD 1700 MHz";;
 	"11") echo "$BAND: FDD 1500 MHz";;
 	"12") echo "$BAND: FDD  700 MHz";;
 	"13") echo "$BAND: FDD  700 MHz";;
@@ -77,15 +80,21 @@ bandtxt() {
 	"19") echo "$BAND: FDD  850 MHz";;
 	"20") echo "$BAND: FDD  800 MHz";;
 	"21") echo "$BAND: FDD 1500 MHz";;
+	"22") echo "$BAND: FDD 3500 MHz";;
+	"23") echo "$BAND: FDD 2000 MHz";;
 	"24") echo "$BAND: FDD 1600 MHz";;
 	"25") echo "$BAND: FDD 1900 MHz";;
 	"26") echo "$BAND: FDD  850 MHz";;
+	"27") echo "$BAND: FDD  800 MHz";;
 	"28") echo "$BAND: FDD  700 MHz";;
 	"29") echo "$BAND: SDL  700 MHz";;
 	"30") echo "$BAND: FDD 2300 MHz";;
 	"31") echo "$BAND: FDD  450 MHz";;
 	"32") echo "$BAND: SDL 1500 MHz";;
+	"33") echo "$BAND: TDD 1900 MHz";;
 	"34") echo "$BAND: TDD 2000 MHz";;
+	"35") echo "$BAND: TDD 1900 MHz";;
+	"36") echo "$BAND: TDD 1900 MHz";;
 	"37") echo "$BAND: TDD 1900 MHz";;
 	"38") echo "$BAND: TDD 2600 MHz";;
 	"39") echo "$BAND: TDD 1900 MHz";;
@@ -93,16 +102,21 @@ bandtxt() {
 	"41") echo "$BAND: TDD 2500 MHz";;
 	"42") echo "$BAND: TDD 3500 MHz";;
 	"43") echo "$BAND: TDD 3700 MHz";;
+	"44") echo "$BAND: TDD  700 MHz";;
+	"45") echo "$BAND: TDD 1500 MHz";;
 	"46") echo "$BAND: TDD 5200 MHz";;
 	"47") echo "$BAND: TDD 5900 MHz";;
 	"48") echo "$BAND: TDD 3500 MHz";;
+	"49") echo "$BAND: TDD 3500 MHz";;
 	"50") echo "$BAND: TDD 1500 MHz";;
 	"51") echo "$BAND: TDD 1500 MHz";;
+	"52") echo "$BAND: TDD 3300 MHz";;
 	"53") echo "$BAND: TDD 2400 MHz";;
 	"54") echo "$BAND: TDD 1600 MHz";;
 	"65") echo "$BAND: FDD 2100 MHz";;
 	"66") echo "$BAND: FDD 1700 MHz";;
 	"67") echo "$BAND: SDL  700 MHz";;
+	"68") echo "$BAND: FDD  700 MHz";;
 	"69") echo "$BAND: SDL 2600 MHz";;
 	"70") echo "$BAND: FDD 1700 MHz";;
 	"71") echo "$BAND: FDD  600 MHz";;
@@ -119,6 +133,15 @@ bandtxt() {
 	"107") echo "$BAND: SDO  600 MHz";;
 	"108") echo "$BAND: SDO  500 MHz";;
 	"111") echo "$BAND: FDD 1800 MHz";;
+	"112") echo "$BAND: SDO  500 MHz";;
+	"113") echo "$BAND: SDO  600 MHz";;
+	"246") echo "$BAND: SDO 1500 MHz";;
+	"249") echo "$BAND: TDD 1600 MHz";;
+	"252") echo "$BAND: FDD 2100 MHz";;
+	"253") echo "$BAND: FDD 1600 MHz";;
+	"254") echo "$BAND: FDD 2400 MHz";;
+	"255") echo "$BAND: FDD 1600 MHz";;
+	"256") echo "$BAND: FDD 2100 MHz";;
 	esac
 }
 
@@ -144,7 +167,8 @@ bandtxt5g() {
 	"26") echo "$BAND: FDD  850 MHz";;
 	"28") echo "$BAND: FDD  700 MHz";;
 	"29") echo "$BAND: SDL  700 MHz";;
-	"30") echo "$BAND: TDD 2300 MHz";;
+	"30") echo "$BAND: FDD 2300 MHz";;
+	"31") echo "$BAND: FDD  450 MHz";;
 	"34") echo "$BAND: TDD 2100 MHz";;
 	"38") echo "$BAND: TDD 2600 MHz";;
 	"39") echo "$BAND: TDD 1900 MHz";;
@@ -160,14 +184,16 @@ bandtxt5g() {
 	"65") echo "$BAND: FDD 2100 MHz";;
 	"66") echo "$BAND: FDD 1700/2100 MHz";;
 	"67") echo "$BAND: SDL  700 MHz";;
+	"68") echo "$BAND: FDD  700 MHz";;
 	"70") echo "$BAND: FDD 2000 MHz";;
 	"71") echo "$BAND: FDD  600 MHz";;
+	"72") echo "$BAND: FDD  450 MHz";;
 	"74") echo "$BAND: FDD 1500 MHz";;
 	"75") echo "$BAND: SDL 1500 MHz";;
 	"76") echo "$BAND: SDL 1500 MHz";;
 	"77") echo "$BAND: TDD 3700 MHz";;
 	"78") echo "$BAND: TDD 3500 MHz";;
-	"79") echo "$BAND: TDD 4700 MHz";;
+	"79") echo "$BAND: TDD 4500 MHz";;
 	"80") echo "$BAND: SUL 1800 MHz";;
 	"81") echo "$BAND: SUL  900 MHz";;
 	"82") echo "$BAND: SUL  800 MHz";;
@@ -187,13 +213,24 @@ bandtxt5g() {
 	"96") echo "$BAND: TDD 6000 MHz";;
 	"97") echo "$BAND: SUL 2300 MHz";;
 	"98") echo "$BAND: SUL 1900 MHz";;
-	"99") echo "$BAND: SUL 1600 MHz)";;
+	"99") echo "$BAND: SUL 1600 MHz";;
 	"100") echo "$BAND: FDD  900 MHz";;
 	"101") echo "$BAND: TDD 1900 MHz";;
 	"102") echo "$BAND: TDD 6200 MHz";;
 	"104") echo "$BAND: TDD 6700 MHz";;
 	"105") echo "$BAND: FDD  600 MHz";;
+	"106") echo "$BAND: FDD  900 MHz";;
+	"109") echo "$BAND: FDD 700/1500 MHz";;
 	"110") echo "$BAND: FDD 1400 MHz";;
+	"247") echo "$BAND: FDD 14000 MHz";;
+	"248") echo "$BAND: FDD 14000 MHz";;
+	"250") echo "$BAND: FDD 1600 MHz";;
+	"251") echo "$BAND: FDD 1600 MHz";;
+	"252") echo "$BAND: FDD 2100 MHz";;
+	"253") echo "$BAND: FDD 1600 MHz";;
+	"254") echo "$BAND: FDD 2400 MHz";;
+	"255") echo "$BAND: FDD 1600 MHz";;
+	"256") echo "$BAND: FDD 2100 MHz";;
 	"257") echo "$BAND: 28 GHz";;
 	"258") echo "$BAND: 26 GHz";;
 	"259") echo "$BAND: 41 GHz";;
@@ -201,6 +238,11 @@ bandtxt5g() {
 	"261") echo "$BAND: 28 GHz";;
 	"262") echo "$BAND: 47 GHz";;
 	"263") echo "$BAND: 60 GHz";;
+	"508") echo "$BAND: FDD 14 GHz";;
+	"509") echo "$BAND: FDD 14 GHz";;
+	"510") echo "$BAND: FDD 28 GHz";;
+	"511") echo "$BAND: FDD 28 GHz";;
+	"512") echo "$BAND: FDD 28 GHz";;
 	esac
 }
 
